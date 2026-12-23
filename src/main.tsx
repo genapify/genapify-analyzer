@@ -17,6 +17,9 @@ import { applyPrefs, loadPrefs } from './lib/theme';
 
 applyPrefs(loadPrefs());
 
+// The title bar is drawn over the app's own on macOS, where the window's buttons need room.
+if (navigator.userAgent.includes('Macintosh')) document.documentElement.dataset.platform = 'mac';
+
 // Dev only: a scripted walk through the app. Start with VITE_ANALYZER_PROBE=1 and read the "[ui]" lines.
 if (import.meta.env.DEV && import.meta.env.VITE_ANALYZER_PROBE) {
   void import('./dev/probe');

@@ -1,6 +1,8 @@
 import { useState } from 'react';
-import { Play, Square, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, GripVertical, MoreHorizontal, Play, Square } from 'lucide-react';
 
+import * as actions from '../lib/actions';
+import { enterCell, focusCellAt } from '../lib/cells';
 import { api } from '../lib/ipc';
 import { KIND_LABEL, type Cell } from '../lib/types';
 import { useApp } from '../store/app';
@@ -8,20 +10,34 @@ import { CellOutputs } from './CellOutputs';
 import { ChartFigure } from './ChartFigure';
 import { CodeEditor } from './CodeEditor';
 import { MarkdownView } from './MarkdownView';
+import { Menu, type MenuItem } from './Menu';
 import { Glyph, stateText } from './ui';
 
-export function CellView({ cell, index }: { cell: Cell; index: number }) {
+interface Props {
+  cell: Cell;
+  index: number;
+  dragging: boolean;
+  onDragStart: (id: string, event: React.PointerEvent) => void;
+}
+
+export function CellView({ cell, index, dragging, onDragStart }: Props) {
   const act = useApp((s) => s.act);
   const nb = useApp((s) => s.nb);
+  const dataVersion = useApp((s) => s.dataVersion);
+  const active = useApp((s) => s.activeCell === cell.id);
+  const selected = useApp((s) => s.selected.includes(cell.id));
+  const setActiveCell = useApp((s) => s.setActiveCell);
   const editChart = useApp((s) => s.editChart);
+  const [renaming, setRenaming] = useState(false);
+  const [showOutput, setShowOutput] = useState(true);
   const running = cell.state === 'running';
+  const spec = cell.chart;
+  const last = (nb?.cells.length ?? 1) - 1;
 
-  const run = () => act(running ? api.stop() : api.runCell(cell.id));
+  const run = () => actions.runCell(cell.id);
   const runNext = () => {
     void act(api.runCell(cell.id));
-    const next = document.querySelector<HTMLElement>(`[data-index="${index + 1}"] .cm-content, [data-index="${index + 1}"] .md-view`);
-    next?.focus();
-    next?.scrollIntoView({ block: 'nearest' });
+    focusCellAt(index + 1);
   };
 
   // Hovering a cell shows what it feeds and what feeds it.
@@ -62,20 +78,83 @@ export function CellView({ cell, index }: { cell: Cell; index: number }) {
     });
   };
 
-  const spec = cell.chart;
+  // With focus on the cell rather than in its editor, the arrows walk the notebook,
+  // and with Shift they pick the cells they pass.
+  const onKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
+    if (e.target !== e.currentTarget) return;
+    const step = e.key === 'ArrowUp' ? -1 : e.key === 'ArrowDown' ? 1 : 0;
+    if (step) {
+      e.preventDefault();
+      const next = nb?.cells[index + step];
+      if (e.shiftKey && next) useApp.getState().selectRange(useApp.getState().anchor ?? cell.id, next.id);
+      focusCellAt(index + step, 'cell', false);
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      enterCell(e.currentTarget);
+    } else if (e.key === 'Escape') {
+      useApp.getState().setSelected([]);
+    }
+  };
+
+  // Shift or Cmd on the header picks cells; any other click just works in the cell.
+  const onHeaderMouseDown = (e: React.MouseEvent) => {
+    if (e.button !== 0 || !(e.shiftKey || e.metaKey || e.ctrlKey) || (e.target as HTMLElement).closest('button')) return;
+    e.preventDefault();
+    const s = useApp.getState();
+    if (e.shiftKey) s.selectRange(s.anchor ?? cell.id, cell.id);
+    else {
+      s.toggleSelected(cell.id);
+      s.setAnchor(cell.id);
+    }
+  };
+
+  // Working in a cell that is not picked ends the selection.
+  const onFocus = () => {
+    const s = useApp.getState();
+    setActiveCell(cell.id);
+    if (!s.selected.includes(cell.id)) {
+      s.setSelected([]);
+      s.setAnchor(cell.id);
+    }
+  };
+
+  const items: MenuItem[] = [];
+  if (cell.kind !== 'markdown') {
+    items.push(
+      { label: running ? 'Stop' : 'Run cell', shortcut: '⌘↵', onSelect: run },
+      { label: 'Run and move to next', shortcut: '⇧↵', disabled: running, onSelect: runNext },
+    );
+  }
+  items.push(
+    { label: 'Move up', shortcut: '⌥↑', disabled: index === 0, onSelect: () => actions.moveCellBy(cell.id, -1) },
+    { label: 'Move down', shortcut: '⌥↓', disabled: index === last, onSelect: () => actions.moveCellBy(cell.id, 1) },
+    { label: 'Duplicate', onSelect: () => void actions.duplicateCell(cell.id) },
+  );
+  if (cell.kind === 'sql') items.push({ label: 'Rename result', onSelect: () => setRenaming(true) });
+  if (cell.kind === 'chart' && spec) items.push({ label: 'Edit in Explorer', onSelect: () => editChart(cell.id, spec) });
+  items.push(
+    { label: 'Copy source', onSelect: () => void actions.copy(cell.source, 'Source') },
+    { label: 'Delete cell', danger: true, onSelect: () => void actions.deleteCell(cell.id) },
+  );
 
   return (
     <article
-      className={`cell ${cell.kind} g-${cell.state}`}
+      className={`cell ${cell.kind} g-${cell.state} ${active ? 'active' : ''} ${selected ? 'selected' : ''} ${dragging ? 'dragging' : ''}`}
       id={`cell-${cell.id}`}
       data-id={cell.id}
       data-index={index}
+      tabIndex={-1}
       onMouseEnter={showRelations}
       onMouseLeave={hideRelations}
+      onKeyDown={onKeyDown}
+      onFocusCapture={onFocus}
+      onBlurCapture={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setActiveCell(null);
+      }}
     >
-      <header className="cellhead">
+      <header className="cellhead" onMouseDown={onHeaderMouseDown}>
         <span className={`kind ${cell.kind}`}>{KIND_LABEL[cell.kind]}</span>
-        {cell.kind === 'sql' ? <SqlName cell={cell} /> : cell.name ? <span className="cname">{cell.name}</span> : null}
+        {cell.kind === 'sql' ? <SqlName cell={cell} renaming={renaming} setRenaming={setRenaming} /> : cell.name ? <span className="cname">{cell.name}</span> : null}
         {cell.kind !== 'markdown' && (
           <span className="st">
             <Glyph state={cell.state} />
@@ -89,14 +168,20 @@ export function CellView({ cell, index }: { cell: Cell; index: number }) {
         )}
         <span className="reltag" />
         <span className="sp" />
+        {cell.outputs.length > 0 && (
+          <button className="iconbtn hover-only" type="button" aria-expanded={showOutput} aria-label={showOutput ? 'Hide output' : 'Show output'} title={showOutput ? 'Hide output' : 'Show output'} onClick={() => setShowOutput((was) => !was)}>
+            {showOutput ? <ChevronDown size={13} strokeWidth={1.5} /> : <ChevronRight size={13} strokeWidth={1.5} />}
+          </button>
+        )}
         {cell.kind !== 'markdown' && (
           <button className="runbtn" type="button" onClick={run} aria-label={running ? 'Stop' : 'Run cell'} title={running ? 'Stop' : 'Run cell and everything that depends on it (Cmd+Enter)'}>
             {running ? <Square size={12} strokeWidth={2} /> : <Play size={13} strokeWidth={2} />}
           </button>
         )}
-        <button className="iconbtn del" type="button" onClick={() => act(api.deleteCell(cell.id))} aria-label="Delete cell" title="Delete cell">
-          <X size={13} strokeWidth={1.5} />
+        <button className="iconbtn hover-only grip" type="button" tabIndex={-1} aria-label="Drag to reorder" title="Drag to reorder" onPointerDown={(e) => onDragStart(cell.id, e)}>
+          <GripVertical size={13} strokeWidth={1.5} />
         </button>
+        <Menu label="Cell actions" triggerClassName="iconbtn hover-only" trigger={<MoreHorizontal size={14} strokeWidth={1.5} />} items={items} />
       </header>
 
       {cell.error && <div className="cellerror">{cell.error}</div>}
@@ -106,7 +191,7 @@ export function CellView({ cell, index }: { cell: Cell; index: number }) {
       ) : cell.kind === 'chart' ? (
         spec && spec.source && spec.x ? (
           <div className="out">
-            <ChartFigure spec={spec} height={200} />
+            <ChartFigure spec={spec} version={dataVersion} height={200} />
             <div className="foot">
               <span className="sp" />
               <button className="link" type="button" onClick={() => editChart(cell.id, spec)}>
@@ -126,24 +211,23 @@ export function CellView({ cell, index }: { cell: Cell; index: number }) {
         <CodeEditor cell={cell} onRun={run} onNext={runNext} />
       )}
 
-      <CellOutputs cell={cell} />
+      {showOutput && <CellOutputs cell={cell} />}
     </article>
   );
 }
 
 /** The result name of a SQL cell. Click it to rename. */
-function SqlName({ cell }: { cell: Cell }) {
+function SqlName({ cell, renaming, setRenaming }: { cell: Cell; renaming: boolean; setRenaming: (editing: boolean) => void }) {
   const act = useApp((s) => s.act);
-  const [editing, setEditing] = useState(false);
   const [value, setValue] = useState(cell.name);
 
   const commit = () => {
-    setEditing(false);
+    setRenaming(false);
     const trimmed = value.trim();
     if (trimmed && trimmed !== cell.name) void act(api.setName(cell.id, trimmed));
   };
 
-  if (editing) {
+  if (renaming) {
     return (
       <input
         className="cname-input"
@@ -154,7 +238,7 @@ function SqlName({ cell }: { cell: Cell }) {
         onBlur={commit}
         onKeyDown={(e) => {
           if (e.key === 'Enter') commit();
-          if (e.key === 'Escape') setEditing(false);
+          if (e.key === 'Escape') setRenaming(false);
         }}
       />
     );
@@ -166,7 +250,7 @@ function SqlName({ cell }: { cell: Cell }) {
       title="Rename the result"
       onClick={() => {
         setValue(cell.name);
-        setEditing(true);
+        setRenaming(true);
       }}
     >
       {cell.name}

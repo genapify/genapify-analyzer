@@ -33,16 +33,38 @@ Reactive, in the style of marimo, triggered on demand.
 - **Stale output.** The last output stays visible, dimmed.
 - **Errors.** Shown under the editor, collapsed to the last frame. Dependents are marked blocked.
 - **Dependencies.** Hovering a cell highlights the cells it feeds and the cells that feed it. No always-on graph lines in v1.
-- **Adding cells.** A "+" line between cells on hover, and "/" in an empty cell opens a menu (SQL, Python, Markdown, Chart). A command palette on Cmd+K covers the rest.
-- **Keyboard.** Cmd+Enter runs the cell and its dependents, Shift+Enter runs and moves on, Cmd+Shift+Enter runs everything stale.
-- **Markdown.** Rendered by default, edited on click.
+- **Active cell.** The cell being worked in has a soft ring, and the outline in Sources marks it. Clicking a cell's surface selects it.
+- **Adding cells.** A "+" line between cells on hover, above the first cell as well; the line at the end is always faintly visible. A command palette on Cmd+K covers the rest.
+- **Cell menu.** A "⋯" menu in the header: run, run and move on, move up or down, duplicate, rename result, edit chart, copy source, delete.
+- **Reordering.** Drag the grip in the header, or Alt+Up and Alt+Down.
+- **Undo and redo.** Cmd+Z and Cmd+Shift+Z step through adds, deletes, moves, duplicates, renames and chart changes; typing in one cell is one step. Inside an editor, Cmd+Z undoes typing until the next structural step. A deleted cell comes back not run.
+- **Selecting cells.** Shift+click or Shift+arrows pick a range of cells, Cmd+click adds or removes one, and a bar acts on the selection: run, move, duplicate, delete. Each bulk action is one step in the history.
+- **Find.** Cmd+F searches the text of every cell. Each editor draws the matches, and Enter or Cmd+G steps through them.
+- **Keyboard.** Cmd+Enter runs the cell and its dependents, Shift+Enter runs and moves on, Cmd+Shift+Enter runs everything stale, Cmd+. stops, Cmd+S saves, Cmd+F finds, Cmd+/ lists every shortcut. Escape leaves the editor; the arrows then move between cells, and Enter returns. Up and Down at the first or last line of an editor move to the cell above or below.
+- **Markdown.** Rendered by default, edited on click; Cmd+Enter or Escape finishes.
+- **Output.** Long text can be expanded and copied. A chevron in the header hides or shows a cell's output.
 
 ## Explorer
 
 - **Pinned results.** Tabs that reference tables, not snapshots. They update when upstream cells re-run. A tab whose table was renamed or deleted says so.
-- **Table.** Glide Data Grid as a window onto the engine: rows are fetched in pages, and sorting and filtering are pushed down as SQL over the pinned view. Range copy as TSV, and "Copy as SQL" for the current sort and filter.
-- **Chart.** A small builder (mark, X, Y, colour, aggregation) that emits a Vega-Lite spec, with aggregations run in DuckDB. "Add to notebook" inserts a Chart cell that reads the same table.
-- **Profile.** One row per column: type, distinct count, null share, min / max / mean, and a distribution sparkline.
+- **Table.** Glide Data Grid as a window onto the engine: rows are fetched in pages, and sorting and filtering are pushed down as SQL over the pinned view. A Filter popover holds the filters. A Copy menu copies the selection (fetching pages it has not loaded), copies all rows as TSV or CSV, copies the query behind the current sort and filter as SQL, or exports CSV.
+- **Chart.** A small builder (mark, X, Y, aggregation, colour, title) that emits a Vega-Lite spec, with aggregations run in DuckDB. The draft is kept while you move around, and "Add to notebook" inserts a Chart cell that reads the same table.
+- **Profile.** One row per column: type, distinct count, null share, min / max / mean, and a distribution sparkline. A text column's commonest values are bars; clicking one filters the table by it.
+- **Column menu.** Right-click a column header to sort, to filter by that column, or to copy its name.
+
+## Sources
+
+- Five collapsible sections with counts: notebooks, data files, connections, catalog, outline. A search box filters all of them.
+- The catalog shows row counts. Every row has a menu: Query adds a SQL cell that reads the table or the data file, Explore pins it, Copy name copies its name.
+- A data file the engine can read (CSV, TSV, Parquet, JSON) is a view named after the file, so it is queried and explored without a reader function.
+- Connections: "Add connection" attaches a SQLite or DuckDB file under a name and remembers it in the project (`connections.json`). A PostgreSQL string is attached for the session and not saved. The tables of an attached database are in the catalog as `name.schema.table`.
+- When the column is collapsed, each rail icon reopens it at its section.
+
+## Feedback
+
+- Failures and confirmations appear as toasts above the status bar, and go away by themselves or at a click.
+- Closing a notebook, opening another folder or quitting with unsaved changes asks whether to save.
+- The status bar shows run progress, and a Python popover with the interpreter's path and a Restart kernel button.
 
 ## Assistant
 
@@ -56,7 +78,8 @@ The mockup is `docs/wireframes/main-screen.html`. It has light and dark themes a
 - **Colour.** Warm stone neutrals. The notebook page is the lightest surface in light mode and the darkest in dark mode; the other columns are a step away from it. One deep green accent marks what is interactive (`#1E6B4B` light, `#6FCF9C` dark).
 - **State.** A finished cell is a neutral filled dot. Colour is kept for exceptions: amber for stale, red for error, the accent for running. Each state also has its own shape, so it reads without colour.
 - **Cell kind.** A small mono label (`sql`, `python`, `markdown`, `chart`) and a 3px spine on the cell's left edge. The spine also marks related cells on hover.
-- **Density.** Compact is 13px interface text, 12px code and 24px table rows. Comfortable is 14px, 13px and 32px. Both ship; the values are tokens.
+- **Window.** The title is the notebook, the project, and a mark when there are unsaved changes. On macOS the title bar is drawn over the app's own top bar, which is then the window's drag area.
+- **Density.** One density: 13px interface text, 12px code and 24px table rows. The values are tokens. A Compact / Comfortable switch was tried and removed; the mockup still shows it.
 - **Charts.** One hue per series, thin bars with rounded data ends, a hairline grid, a tooltip on every mark, and the Table view as the table-view twin.
 - **Chart palette.** Green, blue, yellow, magenta, violet, orange, aqua, red, assigned in that order. Checked with the dataviz validator on both surfaces: adjacent pairs pass in both themes (worst colour-blind separation 11.9 light, 9.9 dark) and the first three pass the all-pairs check, so scatter-style charts cap at three series. Four light-mode slots sit below 3:1 contrast against the page, which the Table view covers.
   - Light: `#1F9D62`, `#2F7ED8`, `#E3A21A`, `#E07BA6`, `#6B50D8`, `#E8733A`, `#18A7A0`, `#DD4A4A`

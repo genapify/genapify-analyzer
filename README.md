@@ -51,13 +51,18 @@ The smoke test needs the Python environment and skips itself without one.
 
 With `VITE_ANALYZER_PROBE=1 pnpm app`, the app runs a scripted walk through
 itself on load and prints what it finds as `[ui]` lines in the terminal. It covers
-running, the Explorer, editing, stopping a run, and the layout. It is not part of
-a production build.
+running, the Explorer, editing, chart and data refresh, the keyboard, the command
+palette, find, shortcuts, multi-select, toasts, undo, reordering, copy, Sources,
+data files, the connection form, closing with unsaved changes, stopping a run,
+and the layout. It is not part of a production build. Set
+`VITE_ANALYZER_PROBE_STEPS` to a comma-separated list of step names to run only
+those.
 
 ## Not done yet
 
 - Content Security Policy is off. Turn it on before shipping.
-- Notebook connections (Postgres, MySQL, SQLite) are attached from SQL cells
-  with `ATTACH`; there is no UI for saving them.
+- Connections: SQLite and DuckDB files are attached from Sources and remembered
+  with the project; PostgreSQL is attached for the session. Other databases
+  (MySQL, for one) are still attached from a SQL cell with `ATTACH`.
 - The Python runtime is found in `sidecar/.venv`; it is not bundled or downloaded yet.
 - Large Python frames are copied into the engine when they become SQL-visible.

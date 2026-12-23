@@ -1,0 +1,72 @@
+// App-wide shortcuts. One capture-phase listener, so they work wherever focus is.
+
+import { useEffect } from 'react';
+
+import * as actions from './actions';
+import { useDialog } from './dialog';
+import { useApp } from '../store/app';
+
+const mod = (e: KeyboardEvent) => e.metaKey || e.ctrlKey;
+const PANES = ['sources', 'notebook', 'explorer', 'assistant'] as const;
+
+function inTextField(target: EventTarget | null): boolean {
+  return target instanceof HTMLElement && !!target.closest('.cm-editor, textarea, input');
+}
+
+export function useHotkeys(): void {
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat) return;
+      const s = useApp.getState();
+      const dialogs = useDialog.getState();
+      if (s.paletteOpen || dialogs.question || dialogs.namePrompt || dialogs.sheet) return;
+
+      if (mod(e)) {
+        const key = e.key.toLowerCase();
+        let run: (() => void) | undefined;
+        if (key === 's' && !e.shiftKey) {
+          run = () => void actions.save();
+        } else if (key === 'k' && !e.shiftKey) {
+          run = () => s.setPaletteOpen(true);
+        } else if (key === 'b') {
+          run = e.altKey ? () => s.commandPanel('right', 'toggle') : () => s.commandPanel('left', 'toggle');
+        } else if (key === 'f' && !e.shiftKey) {
+          run = () => s.openFind();
+        } else if (key === 'g' && s.find.open) {
+          run = () => s.stepFind(e.shiftKey ? -1 : 1);
+        } else if (key === '/') {
+          run = () => dialogs.showShortcuts();
+        } else if (key === '.') {
+          run = () => void actions.stop();
+        } else if (e.key === 'Enter' && e.shiftKey) {
+          run = () => void actions.runStale();
+        } else if (e.key === 'Enter' && !e.altKey && s.activeCell && !inTextField(e.target)) {
+          // Inside an editor the editor's own keymap runs the cell; elsewhere this does.
+          run = () => actions.runCell(s.activeCell!);
+        } else if (key === 'z' || (key === 'y' && e.ctrlKey)) {
+          const forward = e.shiftKey || key === 'y';
+          const entry = forward ? s.nb?.redo : s.nb?.undo;
+          // An editor undoes its own typing; anything else goes through the notebook's history.
+          if (!entry || (entry.text && inTextField(e.target))) return;
+          run = forward ? actions.redo : actions.undo;
+        } else if (!e.shiftKey && !e.altKey && ['1', '2', '3', '4'].includes(e.key)) {
+          run = () => s.focusPane(PANES[Number(e.key) - 1]);
+        }
+        if (run) {
+          e.preventDefault();
+          e.stopPropagation();
+          run();
+        }
+        return;
+      }
+
+      if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown') && s.activeCell) {
+        e.preventDefault();
+        e.stopPropagation();
+        void actions.nudgeCell(s.activeCell, e.key === 'ArrowUp' ? -1 : 1);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, []);
+}

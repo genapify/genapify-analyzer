@@ -165,6 +165,14 @@ pub struct NotebookTab {
 }
 
 /// What the frontend renders. `seq` increases with every snapshot so stale ones can be dropped.
+/// What an undo or redo step would do.
+#[derive(Clone, Debug, Serialize)]
+pub struct HistoryLabel {
+    pub label: String,
+    /// True when the step is a text edit, which an open editor can undo itself.
+    pub text: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct NotebookView {
     pub path: Option<String>,
@@ -178,6 +186,9 @@ pub struct NotebookView {
     /// Every open notebook, and the index of the active one.
     pub tabs: Vec<NotebookTab>,
     pub active: usize,
+    /// The step on top of each history stack, if there is one.
+    pub undo: Option<HistoryLabel>,
+    pub redo: Option<HistoryLabel>,
 }
 
 #[derive(Debug, Default)]

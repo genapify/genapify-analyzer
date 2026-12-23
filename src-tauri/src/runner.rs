@@ -185,10 +185,10 @@ pub fn drop_objects(state: &AppState, names: Vec<String>) {
     if names.is_empty() {
         return;
     }
-    let Ok(catalog) = state.engine.catalog() else { return };
+    let Ok(objects) = state.engine.own_objects() else { return };
     for name in names {
-        let Some(item) = catalog.iter().find(|i| i.name.eq_ignore_ascii_case(&name)) else { continue };
-        let kind = if item.kind == "view" { "VIEW" } else { "TABLE" };
-        let _ = state.engine.execute(&format!("DROP {kind} IF EXISTS {}", quote_ident(&item.name)));
+        let Some((name, kind)) = objects.iter().find(|(n, _)| n.eq_ignore_ascii_case(&name)) else { continue };
+        let kind = if kind == "view" { "VIEW" } else { "TABLE" };
+        let _ = state.engine.execute(&format!("DROP {kind} IF EXISTS {}", quote_ident(name)));
     }
 }

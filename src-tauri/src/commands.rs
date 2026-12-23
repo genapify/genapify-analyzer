@@ -1,5 +1,6 @@
 //! Commands the frontend calls. Every mutation returns the fresh notebook snapshot.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -7,7 +8,8 @@ use std::sync::Arc;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 
-use crate::engine::{self, CatalogItem, ChartSpec, ColumnProfile, TableInfo, TableQuery};
+use crate::engine::{self, CatalogItem, ChartSpec, ColumnInfo, ColumnProfile, TableInfo, TableQuery};
+use crate::history::{Change, Doc};
 use crate::notebook::{mark_stale, next_name, Cell, CellKind, CellState, Notebook, NotebookView};
 use crate::project::{self, Project};
 use crate::runner;
@@ -43,8 +45,29 @@ pub fn app_info(app: AppHandle, state: S) -> AppInfo {
 
 /// Opens a folder as the project and loads its notebooks.
 pub fn open_project(state: &AppState, dir: &Path) -> Cmd<Project> {
-    let project = project::scan(dir)?;
+    let mut project = project::scan(dir)?;
     state.engine.execute(&format!("SET file_search_path = {}", engine::quote_literal(&dir.to_string_lossy())))?;
+    // Nothing from the folder that was open before carries over: its tables and views go with it,
+    // and the databases attached to it are let go.
+    let old: Vec<String> = state.engine.own_objects()?.into_iter().map(|(name, _)| name).collect();
+    runner::drop_objects(state, old);
+    for name in state.engine.attached()? {
+        let _ = state.engine.execute(&format!("DETACH {}", engine::quote_ident(&name)));
+    }
+    // Every data file the engine can read is queryable by its name, without a function call.
+    for file in &project.files {
+        let (Some(view), Some(reader)) = (&file.view, project::reader_for(&file.name)) else { continue };
+        let sql = format!("CREATE OR REPLACE VIEW {} AS SELECT * FROM {reader}({})", engine::quote_ident(view), engine::quote_literal(&file.name));
+        if let Err(err) = state.engine.execute(&sql) {
+            eprintln!("could not register {}: {err}", file.name);
+        }
+    }
+    let connections = project::load_connections(dir);
+    for connection in &connections {
+        if let Err(err) = attach(state, dir, connection) {
+            eprintln!("could not attach {}: {err}", connection.name);
+        }
+    }
     let mut opened = Vec::new();
     for name in &project.notebooks {
         let path = dir.join(name);
@@ -60,14 +83,40 @@ pub fn open_project(state: &AppState, dir: &Path) -> Cmd<Project> {
     }
     ws.notebooks = opened;
     ws.active = 0;
+    ws.connections = connections;
+    project.connections = ws.connections.clone();
     ws.project = Some(project.clone());
     drop(ws);
     state.emit();
     Ok(project)
 }
 
+/// Attaches a file database under its name. A relative path is taken from the project folder.
+fn attach(state: &AppState, dir: &Path, connection: &project::Connection) -> Cmd<()> {
+    let kind = match connection.kind.as_str() {
+        "sqlite" => "SQLITE",
+        "duckdb" => "DUCKDB",
+        other => return Err(format!("unknown connection type {other}")),
+    };
+    let path = Path::new(&connection.path);
+    let path = if path.is_absolute() { path.to_path_buf() } else { dir.join(path) };
+    state.engine.execute(&format!("ATTACH {} AS {} (TYPE {kind})", engine::quote_literal(&path.to_string_lossy()), engine::quote_ident(&connection.name)))
+}
+
 fn stem(file: &str) -> String {
     Path::new(file).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string())
+}
+
+/// The file name for a notebook name, or the reason the name will not do.
+fn notebook_file(name: &str) -> Cmd<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("give the notebook a name".to_string());
+    }
+    if trimmed.starts_with('.') || trimmed.contains(['/', '\\', ':']) {
+        return Err("a notebook name cannot contain a path".to_string());
+    }
+    Ok(if trimmed.ends_with(".analyzer") { trimmed.to_string() } else { format!("{trimmed}.analyzer") })
 }
 
 #[tauri::command]
@@ -107,7 +156,7 @@ pub fn notebook_create(state: S, name: String) -> Cmd<NotebookView> {
         return Err(BUSY.to_string());
     }
     let dir = ws.project.as_ref().map(|p| PathBuf::from(&p.path)).ok_or("open a project folder first")?;
-    let file = if name.ends_with(".analyzer") { name } else { format!("{name}.analyzer") };
+    let file = notebook_file(&name)?;
     let path = dir.join(&file);
     if path.exists() {
         return Err(format!("{file} already exists"));
@@ -115,7 +164,9 @@ pub fn notebook_create(state: S, name: String) -> Cmd<NotebookView> {
     project::save_notebook(&path, &Notebook::default())?;
     ws.notebooks.push(OpenNotebook::new(Some(path), stem(&file), Notebook::default()));
     ws.active = ws.notebooks.len() - 1;
-    ws.project = Some(project::scan(&dir)?);
+    let mut project = project::scan(&dir)?;
+    project.connections = ws.connections.clone();
+    ws.project = Some(project);
     drop(ws);
     state.emit();
     Ok(state.view())
@@ -128,6 +179,59 @@ pub fn notebook_save(state: S) -> Cmd<NotebookView> {
     let path = nb.path.clone().ok_or("this notebook has no file yet")?;
     project::save_notebook(&path, &nb.nb)?;
     nb.dirty = false;
+    drop(ws);
+    Ok(state.view())
+}
+
+/// Gives the active notebook a file in the project folder and saves it there.
+#[tauri::command]
+pub fn notebook_save_as(state: S, name: String) -> Cmd<NotebookView> {
+    save_as(state.inner(), &name)
+}
+
+pub fn save_as(state: &AppState, name: &str) -> Cmd<NotebookView> {
+    let mut ws = state.ws.lock().unwrap();
+    let dir = ws.project.as_ref().map(|p| PathBuf::from(&p.path)).ok_or("open a project folder first")?;
+    let file = notebook_file(name)?;
+    let path = dir.join(&file);
+    if path.exists() {
+        return Err(format!("{file} already exists"));
+    }
+    {
+        let nb = ws.notebook();
+        project::save_notebook(&path, &nb.nb)?;
+        nb.path = Some(path);
+        nb.name = stem(&file);
+        nb.dirty = false;
+    }
+    let mut project = project::scan(&dir)?;
+    project.connections = ws.connections.clone();
+    ws.project = Some(project);
+    drop(ws);
+    state.emit();
+    Ok(state.view())
+}
+
+/// Saves every open notebook that has unsaved changes. A notebook with no file
+/// stops the whole save, so nothing is half done.
+#[tauri::command]
+pub fn notebook_save_all(state: S) -> Cmd<NotebookView> {
+    save_all(state.inner())
+}
+
+pub fn save_all(state: &AppState) -> Cmd<NotebookView> {
+    let mut ws = state.ws.lock().unwrap();
+    let unnamed: Vec<String> = ws.notebooks.iter().filter(|n| n.dirty && n.path.is_none()).map(|n| n.name.clone()).collect();
+    if !unnamed.is_empty() {
+        let verb = if unnamed.len() == 1 { "has" } else { "have" };
+        return Err(format!("{} {verb} no file yet; save it with a name first", unnamed.join(", ")));
+    }
+    for nb in ws.notebooks.iter_mut().filter(|n| n.dirty) {
+        if let Some(path) = nb.path.clone() {
+            project::save_notebook(&path, &nb.nb)?;
+            nb.dirty = false;
+        }
+    }
     drop(ws);
     Ok(state.view())
 }
@@ -149,6 +253,10 @@ pub fn notebook_activate(state: S, index: usize) -> Cmd<NotebookView> {
 
 #[tauri::command]
 pub fn notebook_close(state: S, index: usize) -> Cmd<NotebookView> {
+    close_notebook(state.inner(), index)
+}
+
+pub fn close_notebook(state: &AppState, index: usize) -> Cmd<NotebookView> {
     let mut ws = state.ws.lock().unwrap();
     if ws.running {
         return Err(BUSY.to_string());
@@ -169,21 +277,25 @@ pub fn notebook_close(state: S, index: usize) -> Cmd<NotebookView> {
 // ---- Cells ----
 
 #[tauri::command]
-pub fn cell_add(state: S, kind: CellKind, after: Option<String>) -> NotebookView {
-    add_cell(&state, kind, after)
+pub fn cell_add(state: S, kind: CellKind, after: Option<String>, before: Option<String>) -> NotebookView {
+    add_cell(state.inner(), kind, after.as_deref(), before.as_deref())
 }
 
-/// Adds a cell after `after`, or at the end of the notebook.
-pub fn add_cell(state: &AppState, kind: CellKind, after: Option<String>) -> NotebookView {
+/// Adds a cell before `before`, after `after`, or at the end of the notebook.
+pub fn add_cell(state: &AppState, kind: CellKind, after: Option<&str>, before: Option<&str>) -> NotebookView {
     {
         let mut ws = state.ws.lock().unwrap();
         let nb = ws.notebook();
+        let doc = Doc::of(&nb.nb);
         let name = match kind {
             CellKind::Sql => next_name(&nb.nb.cells, "q"),
             CellKind::Python => next_name(&nb.nb.cells, "x"),
             _ => String::new(),
         };
-        let at = after.as_deref().and_then(|a| nb.index_of(a)).map(|i| i + 1).unwrap_or(nb.nb.cells.len());
+        let at = before
+            .and_then(|b| nb.index_of(b))
+            .or_else(|| after.and_then(|a| nb.index_of(a)).map(|i| i + 1))
+            .unwrap_or(nb.nb.cells.len());
         let mut cell = Cell::new(uuid::Uuid::new_v4().to_string(), kind, name, String::new());
         if kind == CellKind::Chart {
             cell.chart = Some(ChartSpec {
@@ -200,46 +312,184 @@ pub fn add_cell(state: &AppState, kind: CellKind, after: Option<String>) -> Note
         nb.nb.cells.insert(at, cell);
         nb.dirty = true;
         nb.refresh();
+        nb.history.record(doc, Change::Add, None);
     }
     state.view()
 }
 
 #[tauri::command]
 pub fn cell_delete(state: S, id: String) -> Cmd<NotebookView> {
+    delete_cells(state.inner(), std::slice::from_ref(&id))
+}
+
+#[tauri::command]
+pub fn cells_delete(state: S, ids: Vec<String>) -> Cmd<NotebookView> {
+    delete_cells(state.inner(), &ids)
+}
+
+/// Deletes several cells as one step in the history. Cells that are not there are skipped.
+pub fn delete_cells(state: &AppState, ids: &[String]) -> Cmd<NotebookView> {
     let mut ws = state.ws.lock().unwrap();
     let nb = ws.notebook();
-    let Some(index) = nb.index_of(&id) else { return Err("no such cell".to_string()) };
-    let number = index + 1;
-    let dependents: Vec<String> = nb.graph.downstream(&id).into_iter().filter(|c| c != &id).collect();
-    let cell = nb.nb.cells.remove(index);
-    let mut defs: Vec<String> = cell.analysis.defs.iter().filter(|d| d.import.is_none()).map(|d| d.name.clone()).collect();
-    defs.extend(nb.registered.remove(&id).unwrap_or_default());
+    let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    if !nb.nb.cells.iter().any(|c| wanted.contains(c.id.as_str())) {
+        drop(ws);
+        return Ok(state.view());
+    }
+    let doc = Doc::of(&nb.nb);
+    // What depends on the cells that are going, worked out while the graph still has them.
+    let mut orphaned: Vec<(String, String)> = Vec::new();
+    for (index, cell) in nb.nb.cells.iter().enumerate() {
+        if !wanted.contains(cell.id.as_str()) {
+            continue;
+        }
+        for dep in nb.graph.downstream(&cell.id).into_iter().filter(|c| c != &cell.id) {
+            orphaned.push((dep, format!("cell {} was deleted", index + 1)));
+        }
+    }
+    let mut defs: Vec<String> = Vec::new();
+    let mut gone = 0;
+    let mut kept = Vec::with_capacity(nb.nb.cells.len());
+    for cell in nb.nb.cells.drain(..) {
+        if wanted.contains(cell.id.as_str()) {
+            defs.extend(cell.analysis.defs.iter().filter(|d| d.import.is_none()).map(|d| d.name.clone()));
+            defs.extend(nb.registered.remove(&cell.id).unwrap_or_default());
+            gone += 1;
+        } else {
+            kept.push(cell);
+        }
+    }
+    nb.nb.cells = kept;
     nb.dirty = true;
     nb.refresh();
-    for dep in &dependents {
-        if let Some(c) = nb.cell(dep) {
+    nb.history.record_many(doc, Change::Delete, gone);
+    for (dep, reason) in orphaned {
+        if let Some(c) = nb.cell(&dep) {
             if !matches!(c.state, CellState::Never | CellState::Running) {
                 c.state = CellState::Stale;
-                c.reason = Some(format!("cell {number} was deleted"));
+                c.reason = Some(reason);
             }
         }
     }
     drop(ws);
-    runner::drop_objects(&state, defs);
+    runner::drop_objects(state, defs);
     Ok(state.view())
 }
 
+/// Moves a cell to `index` in the notebook.
 #[tauri::command]
 pub fn cell_move(state: S, id: String, index: usize) -> Cmd<NotebookView> {
+    move_cell(state.inner(), &id, index)
+}
+
+pub fn move_cell(state: &AppState, id: &str, index: usize) -> Cmd<NotebookView> {
     let mut ws = state.ws.lock().unwrap();
     let nb = ws.notebook();
-    let from = nb.index_of(&id).ok_or("no such cell")?;
-    let cell = nb.nb.cells.remove(from);
-    let to = index.min(nb.nb.cells.len());
-    nb.nb.cells.insert(to, cell);
-    nb.dirty = true;
+    let from = nb.index_of(id).ok_or("no such cell")?;
+    let to = index.min(nb.nb.cells.len().saturating_sub(1));
+    if to != from {
+        let doc = Doc::of(&nb.nb);
+        let cell = nb.nb.cells.remove(from);
+        nb.nb.cells.insert(to, cell);
+        nb.dirty = true;
+        nb.history.record(doc, Change::Move, Some(id.to_string()));
+    }
     drop(ws);
     Ok(state.view())
+}
+
+/// Moves the given cells, as one block, one place up or down.
+#[tauri::command]
+pub fn cells_move(state: S, ids: Vec<String>, down: bool) -> Cmd<NotebookView> {
+    move_cells(state.inner(), &ids, down)
+}
+
+/// Moves the given cells, as one block, one place up or down, as one step in the
+/// history. Nothing moves when the block is already at that end of the notebook.
+pub fn move_cells(state: &AppState, ids: &[String], down: bool) -> Cmd<NotebookView> {
+    let mut ws = state.ws.lock().unwrap();
+    let nb = ws.notebook();
+    let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let picked: Vec<&Cell> = nb.nb.cells.iter().filter(|c| wanted.contains(c.id.as_str())).collect();
+    let (Some(first), Some(last)) = (picked.first(), picked.last()) else {
+        drop(ws);
+        return Ok(state.view());
+    };
+    let first = nb.index_of(&first.id).unwrap_or(0);
+    let last = nb.index_of(&last.id).unwrap_or(0);
+    let blocked = if down { last + 1 >= nb.nb.cells.len() } else { first == 0 };
+    if blocked {
+        drop(ws);
+        return Ok(state.view());
+    }
+    let count = picked.len();
+    // With the picked cells out, the block goes before the cell that was above it, or after the one that was below.
+    let at = if down { last + 2 - count } else { first - 1 };
+    let doc = Doc::of(&nb.nb);
+    let mut cells: Vec<Cell> = nb.nb.cells.iter().filter(|c| !wanted.contains(c.id.as_str())).cloned().collect();
+    cells.splice(at..at, picked.into_iter().cloned());
+    nb.nb.cells = cells;
+    nb.dirty = true;
+    nb.history.record_many(doc, Change::Move, count);
+    drop(ws);
+    Ok(state.view())
+}
+
+/// Copies a cell, source and chart included, to just below the original.
+#[tauri::command]
+pub fn cell_duplicate(state: S, id: String) -> Cmd<NotebookView> {
+    duplicate_cells(state.inner(), std::slice::from_ref(&id))
+}
+
+#[tauri::command]
+pub fn cells_duplicate(state: S, ids: Vec<String>) -> Cmd<NotebookView> {
+    duplicate_cells(state.inner(), &ids)
+}
+
+/// Copies several cells, each one just below its original, as one step in the history.
+pub fn duplicate_cells(state: &AppState, ids: &[String]) -> Cmd<NotebookView> {
+    let mut ws = state.ws.lock().unwrap();
+    let nb = ws.notebook();
+    let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let doc = Doc::of(&nb.nb);
+    let mut taken: Vec<String> = Vec::new();
+    let mut copies: Vec<(usize, Cell)> = Vec::new();
+    for cell in nb.nb.cells.iter().filter(|c| wanted.contains(c.id.as_str())) {
+        let at = nb.index_of(&cell.id).map(|i| i + 1).unwrap_or(nb.nb.cells.len());
+        let mut copy = cell.clone();
+        copy.id = uuid::Uuid::new_v4().to_string();
+        copy.state = CellState::Never;
+        copy.reason = None;
+        copy.error = None;
+        copy.outputs.clear();
+        copy.duration_ms = None;
+        copy.prev_defs.clear();
+        if copy.kind == CellKind::Sql {
+            let stem = if engine::is_identifier(&copy.name) { copy.name.clone() } else { "q".to_string() };
+            copy.name = free_name(&nb.nb.cells, &stem, &taken);
+            taken.push(copy.name.clone());
+            // Analysed afresh, so that the copy's "used to define" list does not hold the original's result name.
+            copy.analysis = Analysis::default();
+            copy.analyze_sql();
+        }
+        copies.push((at, copy));
+    }
+    let count = copies.len();
+    // From the bottom up, so that the positions worked out above stay right.
+    for (at, copy) in copies.into_iter().rev() {
+        nb.nb.cells.insert(at, copy);
+    }
+    nb.dirty = true;
+    nb.refresh();
+    nb.history.record_many(doc, Change::Duplicate, count);
+    drop(ws);
+    Ok(state.view())
+}
+
+/// A result name like the stem, with a number, that no cell and no earlier copy has taken.
+fn free_name(cells: &[Cell], stem: &str, taken: &[String]) -> String {
+    let used: HashSet<&str> = cells.iter().map(|c| c.name.as_str()).chain(taken.iter().map(String::as_str)).collect();
+    (1..).map(|n| format!("{stem}{n}")).find(|name| !used.contains(name.as_str())).unwrap_or_default()
 }
 
 #[tauri::command]
@@ -252,10 +502,14 @@ pub async fn set_source(state: &Arc<AppState>, id: &str, source: &str) -> Cmd<No
     let kind = {
         let mut ws = state.ws.lock().unwrap();
         let nb = ws.notebook();
-        let Some(c) = nb.cell(id) else { return Err("no such cell".to_string()) };
-        let kind = c.kind;
-        c.source = source.to_string();
-        nb.dirty = true;
+        let Some(index) = nb.index_of(id) else { return Err("no such cell".to_string()) };
+        let kind = nb.nb.cells[index].kind;
+        if nb.nb.cells[index].source != source {
+            let doc = Doc::of(&nb.nb);
+            nb.nb.cells[index].source = source.to_string();
+            nb.dirty = true;
+            nb.history.record(doc, Change::Source, Some(id.to_string()));
+        }
         kind
     };
     let analysis = match (kind, state.sidecar()) {
@@ -327,15 +581,19 @@ pub fn cell_set_name(state: S, id: String, name: String) -> Cmd<NotebookView> {
     }
     let mut ws = state.ws.lock().unwrap();
     let nb = ws.notebook();
-    let Some(c) = nb.cell(&id) else { return Err("no such cell".to_string()) };
-    if c.kind != CellKind::Sql {
+    let Some(index) = nb.index_of(&id) else { return Err("no such cell".to_string()) };
+    if nb.nb.cells[index].kind != CellKind::Sql {
         return Err("only SQL cells can be renamed".to_string());
     }
-    c.name = name;
-    c.analyze_sql();
-    nb.dirty = true;
-    nb.refresh();
-    mark_stale(&mut nb.nb.cells, &nb.graph, &id, "renamed");
+    if nb.nb.cells[index].name != name {
+        let doc = Doc::of(&nb.nb);
+        nb.nb.cells[index].name = name;
+        nb.nb.cells[index].analyze_sql();
+        nb.dirty = true;
+        nb.refresh();
+        mark_stale(&mut nb.nb.cells, &nb.graph, &id, "renamed");
+        nb.history.record(doc, Change::Name, Some(id));
+    }
     drop(ws);
     Ok(state.view())
 }
@@ -344,17 +602,145 @@ pub fn cell_set_name(state: S, id: String, name: String) -> Cmd<NotebookView> {
 pub fn cell_set_chart(state: S, id: String, chart: ChartSpec) -> Cmd<NotebookView> {
     let mut ws = state.ws.lock().unwrap();
     let nb = ws.notebook();
-    let Some(c) = nb.cell(&id) else { return Err("no such cell".to_string()) };
-    if c.kind != CellKind::Chart {
+    let Some(index) = nb.index_of(&id) else { return Err("no such cell".to_string()) };
+    if nb.nb.cells[index].kind != CellKind::Chart {
         return Err("not a chart cell".to_string());
     }
-    c.chart = Some(chart);
-    c.analyze_chart();
-    nb.dirty = true;
-    nb.refresh();
-    mark_stale(&mut nb.nb.cells, &nb.graph, &id, "edited");
+    if nb.nb.cells[index].chart.as_ref() != Some(&chart) {
+        let doc = Doc::of(&nb.nb);
+        nb.nb.cells[index].chart = Some(chart);
+        nb.nb.cells[index].analyze_chart();
+        nb.dirty = true;
+        nb.refresh();
+        mark_stale(&mut nb.nb.cells, &nb.graph, &id, "edited");
+        nb.history.record(doc, Change::Chart, Some(id));
+    }
     drop(ws);
     Ok(state.view())
+}
+
+// ---- Undo and redo ----
+
+#[tauri::command]
+pub async fn notebook_undo(state: S<'_>) -> Cmd<NotebookView> {
+    step_history(state.inner(), false).await
+}
+
+#[tauri::command]
+pub async fn notebook_redo(state: S<'_>) -> Cmd<NotebookView> {
+    step_history(state.inner(), true).await
+}
+
+/// Moves the active notebook one step back or forward in its history.
+pub async fn step_history(state: &Arc<AppState>, forward: bool) -> Cmd<NotebookView> {
+    let (python, dropped) = {
+        let mut ws = state.ws.lock().unwrap();
+        if ws.running {
+            return Err(BUSY.to_string());
+        }
+        let nb = ws.notebook();
+        let current = Doc::of(&nb.nb);
+        let entry = if forward { nb.history.redo(current) } else { nb.history.undo(current) };
+        match entry {
+            Some(entry) => restore(nb, entry.doc),
+            None => (Vec::new(), Vec::new()),
+        }
+    };
+    runner::drop_objects(state, dropped);
+
+    // The kernel analyses Python outside the lock, as an edit does.
+    let mut analyses = Vec::new();
+    if let Some(sidecar) = state.sidecar() {
+        for (id, source) in &python {
+            if let Ok(analysis) = sidecar.analyze(source).await {
+                analyses.push((id.clone(), source.clone(), analysis));
+            }
+        }
+    }
+    {
+        let mut ws = state.ws.lock().unwrap();
+        let nb = ws.notebook();
+        for (id, source, analysis) in analyses {
+            if let Some(c) = nb.cell(&id) {
+                if c.source == source {
+                    apply_python(c, analysis);
+                }
+            }
+        }
+        nb.refresh();
+    }
+    state.emit();
+    Ok(state.view())
+}
+
+/// Applies a snapshot to an open notebook: cells that are not in it are
+/// removed, cells that are missing are put back in the Not run state, and cells
+/// whose text or chart differs are marked stale.
+/// Returns the Python cells for the caller to re-analyse, and the catalog
+/// objects to drop for the cells that were removed.
+fn restore(nb: &mut OpenNotebook, doc: Doc) -> (Vec<(String, String)>, Vec<String>) {
+    let wanted: HashSet<&str> = doc.cells.iter().map(|c| c.id.as_str()).collect();
+    // Cells that depend on a cell that is about to go, worked out while the graph still has it.
+    let mut orphans: HashSet<String> = HashSet::new();
+    for id in nb.nb.cells.iter().map(|c| c.id.clone()).filter(|id| !wanted.contains(id.as_str())).collect::<Vec<_>>() {
+        orphans.extend(nb.graph.downstream(&id).into_iter().filter(|c| c != &id));
+    }
+
+    let mut current: HashMap<String, Cell> = nb.nb.cells.drain(..).map(|c| (c.id.clone(), c)).collect();
+    let mut dropped = Vec::new();
+    let mut changed = Vec::new();
+    let mut cells = Vec::with_capacity(doc.cells.len());
+    for d in doc.cells {
+        cells.push(match current.remove(&d.id) {
+            Some(mut cell) => {
+                if cell.source != d.source || cell.name != d.name || cell.chart != d.chart {
+                    cell.prev_defs = cell.analysis.defs.iter().map(|x| x.name.clone()).collect();
+                    cell.name = d.name;
+                    cell.source = d.source;
+                    cell.chart = d.chart;
+                    analyze(&mut cell);
+                    changed.push(cell.id.clone());
+                }
+                cell
+            }
+            None => {
+                let mut cell = Cell::new(d.id, d.kind, d.name, d.source);
+                cell.chart = d.chart;
+                analyze(&mut cell);
+                cell
+            }
+        });
+    }
+    for (id, cell) in current {
+        dropped.extend(cell.analysis.defs.iter().filter(|d| d.import.is_none()).map(|d| d.name.clone()));
+        dropped.extend(nb.registered.remove(&id).unwrap_or_default());
+    }
+
+    nb.nb.cells = cells;
+    nb.dirty = true;
+    nb.refresh();
+    for id in &changed {
+        mark_stale(&mut nb.nb.cells, &nb.graph, id, "undone");
+    }
+    for id in &orphans {
+        if let Some(c) = nb.nb.cells.iter_mut().find(|c| &c.id == id) {
+            if c.kind != CellKind::Markdown && !matches!(c.state, CellState::Never | CellState::Running) {
+                c.state = CellState::Stale;
+                c.reason = Some("a cell it depended on was removed".to_string());
+            }
+        }
+    }
+    let python = nb.nb.cells.iter().filter(|c| c.kind == CellKind::Python).map(|c| (c.id.clone(), c.source.clone())).collect();
+    (python, dropped)
+}
+
+/// What a cell's source says it defines and uses, for the kinds the app can work out itself.
+fn analyze(cell: &mut Cell) {
+    match cell.kind {
+        CellKind::Sql => cell.analyze_sql(),
+        CellKind::Chart => cell.analyze_chart(),
+        _ => {}
+    }
 }
 
 // ---- Running ----
@@ -362,6 +748,12 @@ pub fn cell_set_chart(state: S, id: String, chart: ChartSpec) -> Cmd<NotebookVie
 #[tauri::command]
 pub fn cell_run(state: S, id: String) {
     start_run(state.inner(), vec![id]);
+}
+
+/// Runs several cells and what depends on them, as one run.
+#[tauri::command]
+pub fn cells_run(state: S, ids: Vec<String>) {
+    start_run(state.inner(), ids);
 }
 
 /// Queues a run of `targets` and everything that depends on them.
@@ -447,13 +839,78 @@ pub fn kernel_restart(state: S) -> Cmd<()> {
     Ok(())
 }
 
-/// Lets a dev-only script in the webview write to the terminal. See src/dev/probe.ts.
+// ---- Connections ----
+
+/// Attaches a database to the project. File databases are remembered in the
+/// project folder; a Postgres string is used now and not written anywhere.
 #[tauri::command]
-pub fn dev_report(message: String) {
-    eprintln!("[ui] {message}");
+pub fn connection_add(state: S, kind: String, name: String, path: Option<String>, dsn: Option<String>) -> Cmd<Project> {
+    add_connection(state.inner(), &kind, &name, path.as_deref(), dsn.as_deref())
 }
 
-// ---- Data ----
+pub fn add_connection(state: &AppState, kind: &str, name: &str, path: Option<&str>, dsn: Option<&str>) -> Cmd<Project> {
+    if !engine::is_identifier(name) {
+        return Err("a connection name starts with a letter or underscore and holds only letters, digits and underscores".to_string());
+    }
+    let mut ws = state.ws.lock().unwrap();
+    let dir = ws.project.as_ref().map(|p| PathBuf::from(&p.path)).ok_or("open a project folder first")?;
+    if ws.connections.iter().any(|c| c.name.eq_ignore_ascii_case(name)) {
+        return Err(format!("{name} is already connected"));
+    }
+    match kind {
+        "sqlite" | "duckdb" => {
+            let path = path.map(str::trim).filter(|p| !p.is_empty()).ok_or("choose a database file")?;
+            let connection = project::Connection { name: name.to_string(), kind: kind.to_string(), path: path.to_string() };
+            attach(state, &dir, &connection)?;
+            ws.connections.push(connection);
+            project::save_connections(&dir, &ws.connections)?;
+        }
+        "postgres" => {
+            let dsn = dsn.map(str::trim).filter(|d| !d.is_empty()).ok_or("enter a connection string")?;
+            state.engine.execute("INSTALL postgres; LOAD postgres")?;
+            state.engine.execute(&format!("ATTACH {} AS {} (TYPE POSTGRES)", engine::quote_literal(dsn), engine::quote_ident(name)))?;
+            ws.connections.push(project::Connection { name: name.to_string(), kind: kind.to_string(), path: String::new() });
+        }
+        other => return Err(format!("unknown connection type {other}")),
+    }
+    let mut project = project::scan(&dir)?;
+    project.connections = ws.connections.clone();
+    Ok(project)
+}
+
+/// Lets go of a database. Its file is not touched.
+#[tauri::command]
+pub fn connection_remove(state: S, name: String) -> Cmd<Project> {
+    remove_connection(state.inner(), &name)
+}
+
+pub fn remove_connection(state: &AppState, name: &str) -> Cmd<Project> {
+    let mut ws = state.ws.lock().unwrap();
+    let dir = ws.project.as_ref().map(|p| PathBuf::from(&p.path)).ok_or("open a project folder first")?;
+    if !ws.connections.iter().any(|c| c.name.eq_ignore_ascii_case(&name)) {
+        return Err("no such connection".to_string());
+    }
+    state.engine.execute(&format!("DETACH {}", engine::quote_ident(&name)))?;
+    ws.connections.retain(|c| !c.name.eq_ignore_ascii_case(&name));
+    project::save_connections(&dir, &ws.connections)?;
+    let mut project = project::scan(&dir)?;
+    project.connections = ws.connections.clone();
+    Ok(project)
+}
+
+// ---- Files and data ----
+
+#[tauri::command]
+pub async fn table_columns(state: S<'_>, name: String) -> Cmd<Vec<ColumnInfo>> {
+    let engine = state.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || engine.table_columns(&name)).await.map_err(|e| e.to_string())?
+}
+
+/// Writes text to a path the user chose in a save dialog.
+#[tauri::command]
+pub fn write_text_file(path: String, contents: String) -> Cmd<()> {
+    std::fs::write(&path, contents).map_err(|e| format!("cannot write {path}: {e}"))
+}
 
 #[tauri::command]
 pub async fn table_fetch(state: S<'_>, query: TableQuery) -> Cmd<tauri::ipc::Response> {
@@ -501,4 +958,113 @@ pub async fn table_profile(state: S<'_>, name: String) -> Cmd<Vec<ColumnProfile>
 pub async fn catalog(state: S<'_>) -> Cmd<Vec<CatalogItem>> {
     let engine = state.engine.clone();
     tauri::async_runtime::spawn_blocking(move || engine.catalog()).await.map_err(|e| e.to_string())?
+}
+
+/// Lets a dev-only script in the webview write to the terminal. See src/dev/probe.ts.
+#[tauri::command]
+pub fn dev_report(message: String) {
+    eprintln!("[ui] {message}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sql(id: &str, name: &str, source: &str) -> Cell {
+        Cell::new(id.to_string(), CellKind::Sql, name.to_string(), source.to_string())
+    }
+
+    fn open(cells: Vec<Cell>) -> OpenNotebook {
+        OpenNotebook::new(None, "test".to_string(), Notebook { version: 1, cells })
+    }
+
+    fn ids(nb: &OpenNotebook) -> Vec<&str> {
+        nb.nb.cells.iter().map(|c| c.id.as_str()).collect()
+    }
+
+    #[test]
+    fn restore_puts_a_deleted_cell_back() {
+        let mut nb = open(vec![sql("a", "q1", "SELECT 1 AS x"), sql("b", "q2", "SELECT * FROM q1")]);
+        let doc = Doc::of(&nb.nb);
+        nb.nb.cells.remove(0);
+        nb.refresh();
+
+        let (python, dropped) = restore(&mut nb, doc);
+        assert_eq!(ids(&nb), ["a", "b"]);
+        assert_eq!(nb.nb.cells[0].state, CellState::Never, "a cell that comes back has not been run");
+        assert_eq!(nb.nb.cells[0].analysis.defs.len(), 1, "its SQL is analysed again");
+        assert!(python.is_empty() && dropped.is_empty());
+    }
+
+    #[test]
+    fn restore_drops_a_cell_added_since() {
+        let mut nb = open(vec![sql("a", "q1", "SELECT 1 AS x")]);
+        let doc = Doc::of(&nb.nb);
+        nb.nb.cells.push(sql("b", "q2", "SELECT 2 AS y"));
+        analyze(&mut nb.nb.cells[1]);
+        nb.refresh();
+
+        let (_, dropped) = restore(&mut nb, doc);
+        assert_eq!(ids(&nb), ["a"]);
+        assert_eq!(dropped, ["q2"], "the catalog is told to drop what the added cell would have defined");
+    }
+
+    #[test]
+    fn restore_marks_a_changed_cell_and_its_dependents_stale() {
+        let mut nb = open(vec![sql("a", "q1", "SELECT 1 AS x"), sql("b", "q2", "SELECT * FROM q1")]);
+        for c in &mut nb.nb.cells {
+            c.state = CellState::Ok;
+        }
+        let doc = Doc::of(&nb.nb);
+        nb.nb.cells[0].source = "SELECT 2 AS x".to_string();
+        nb.refresh();
+
+        restore(&mut nb, doc);
+        assert_eq!(nb.nb.cells[0].source, "SELECT 1 AS x");
+        assert_eq!(nb.nb.cells[0].state, CellState::Stale);
+        assert_eq!(nb.nb.cells[1].state, CellState::Stale);
+        assert_eq!(nb.nb.cells[1].reason.as_deref(), Some("depends on cell 1"));
+    }
+
+    #[test]
+    fn restore_marks_cells_that_lost_a_dependency() {
+        let mut nb = open(vec![sql("a", "q1", "SELECT 1 AS x"), sql("b", "q2", "SELECT * FROM q1")]);
+        for c in &mut nb.nb.cells {
+            c.state = CellState::Ok;
+        }
+        let doc = Doc::of(&nb.nb);
+
+        // b was added after the snapshot and depends on a, which stays.
+        nb.nb.cells.push(sql("c", "q3", "SELECT * FROM q1"));
+        nb.nb.cells[2].state = CellState::Ok;
+        nb.refresh();
+        restore(&mut nb, doc);
+
+        assert_eq!(ids(&nb), ["a", "b"]);
+        assert_eq!(nb.nb.cells[1].state, CellState::Ok, "b still has what it depends on");
+    }
+
+    #[test]
+    fn restore_stales_a_dependent_of_a_removed_cell() {
+        let mut nb = open(vec![sql("a", "q1", "SELECT 1 AS x"), sql("b", "q2", "SELECT * FROM q1")]);
+        for c in &mut nb.nb.cells {
+            c.state = CellState::Ok;
+        }
+        // The snapshot has only b, with the same source: a goes, and b loses what it reads.
+        let doc = Doc { cells: vec![crate::history::DocCell::of(&nb.nb.cells[1])] };
+
+        restore(&mut nb, doc);
+        assert_eq!(ids(&nb), ["b"]);
+        assert_eq!(nb.nb.cells[0].state, CellState::Stale);
+        assert_eq!(nb.nb.cells[0].reason.as_deref(), Some("a cell it depended on was removed"));
+    }
+
+    #[test]
+    fn notebook_file_rejects_paths_and_empty_names() {
+        assert_eq!(notebook_file(" sales ").unwrap(), "sales.analyzer");
+        assert_eq!(notebook_file("sales.analyzer").unwrap(), "sales.analyzer");
+        assert!(notebook_file("  ").is_err());
+        assert!(notebook_file("a/b").is_err());
+        assert!(notebook_file(".hidden").is_err());
+    }
 }

@@ -25,8 +25,12 @@ async function until<T>(what: string, check: () => T | null | undefined | false,
   }
 }
 
+// VITE_ANALYZER_PROBE_STEPS=run,explorer limits the walk to the named steps.
+const only = (import.meta.env.VITE_ANALYZER_PROBE_STEPS ?? '').split(',').filter(Boolean);
+
 /** Runs one part of the walk. A failure is reported and the walk carries on. */
 async function step(name: string, run: () => Promise<void>) {
+  if (only.length && !only.includes(name)) return;
   try {
     await run();
   } catch (err) {
@@ -43,7 +47,9 @@ const text = (el: Element | null | undefined) => (el?.textContent ?? '').replace
 const byText = (selector: string, label: string) =>
   Array.from(document.querySelectorAll<HTMLElement>(selector)).find((el) => text(el) === label) ?? null;
 const stateOf = (cell: Element) => cell.className.match(/g-(\w+)/)?.[1] ?? '?';
+const isRunning = (cell: Element | null | undefined) => stateOf(cell!) === 'running';
 const cells = () => Array.from(document.querySelectorAll<HTMLElement>('.cell'));
+const order = () => cells().map((c) => c.dataset.id);
 const cellInfo = () =>
   cells().map((c) => ({
     id: c.dataset.id,
@@ -60,9 +66,24 @@ const cellInfo = () =>
 const panels = () => Array.from(document.querySelectorAll('[data-panel]')).map((p) => ({ id: p.id, rect: rect(p) }));
 const sources = () =>
   Array.from(document.querySelectorAll('#panel-sources .sec')).map((s) => ({
-    title: text(s.querySelector('h3')),
+    title: text(s.querySelector('.sec-head')),
     items: Array.from(s.querySelectorAll('.row')).map((r) => text(r)),
   }));
+
+/** Types into a field the way a person would, so React sees the change. */
+function setValue(field: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement, value: string) {
+  const proto = field instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : field instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+  const setter = Object.getOwnPropertyDescriptor(proto, 'value')!.set!;
+  setter.call(field, value);
+  // React listens for `change` on a select and for `input` on the fields that take text.
+  field.dispatchEvent(new Event(field instanceof HTMLSelectElement ? 'change' : 'input', { bubbles: true }));
+}
+
+/** An app-level shortcut, as the window hears it. */
+const key = (init: KeyboardEventInit) => window.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init }));
+
+/** The canvas under `selector`, as text, to tell one drawing from another. */
+const canvasText = (selector: string) => document.querySelector<HTMLCanvasElement>(selector)?.toDataURL().slice(-200) ?? null;
 
 async function waitForRun() {
   await until(
@@ -85,6 +106,30 @@ context.fillText = function (value, ...rest) {
   return fillText.call(this, value, ...rest);
 };
 
+// What reaches the clipboard, whichever route the webview takes.
+const copied: string[] = [];
+const writeText = navigator.clipboard?.writeText?.bind(navigator.clipboard);
+if (writeText) {
+  navigator.clipboard.writeText = async (value: string) => {
+    copied.push(value);
+    return writeText(value);
+  };
+}
+const execCommand = document.execCommand.bind(document);
+document.execCommand = (commandId: string, showUI?: boolean, value?: string): boolean => {
+  const field = document.activeElement as HTMLTextAreaElement | null;
+  if (commandId === 'copy' && field?.value) copied.push(field.value);
+  return execCommand(commandId, showUI, value);
+};
+
+// How often a chart asks the engine for data.
+let chartCalls = 0;
+const chartData = api.chartData;
+api.chartData = (spec) => {
+  chartCalls += 1;
+  return chartData(spec);
+};
+
 // A hidden window stops answering IPC calls after about 20 idle seconds; a steady ping keeps it awake.
 setInterval(() => void send('ping', Date.now()), 5000);
 
@@ -96,6 +141,7 @@ async function main() {
     panels: panels(),
     topbar: text(document.querySelector('.topbar')),
     status: text(document.querySelector('.status')),
+    density: document.documentElement.dataset.density ?? null,
   });
   await send('before-run', cellInfo());
 
@@ -121,7 +167,7 @@ async function main() {
       tabs: Array.from(document.querySelectorAll('.exp-tabs .tab')).map((t) => text(t)),
       foot: text(document.querySelector('.tableview .foot')),
       canvas: rect(document.querySelector('.grid-wrap canvas')),
-      columns: Array.from(document.querySelectorAll('.filterbar select:first-child option')).map((o) => text(o)),
+      columns: Array.from(document.querySelectorAll('.filter-form select:first-child option')).map((o) => text(o)),
       painted: Array.from(new Set(drawn)).slice(0, 24),
     });
 
@@ -139,8 +185,7 @@ async function main() {
   await step('chart-int64', async () => {
     // A 64-bit integer column on x: the values are BigInt, which the chart has to turn into numbers.
     useApp.getState().editChart('c6', { source: 'sales_2026', mark: 'bar', x: 'order_id', y: 'amount', color: null, aggregate: 'sum', time_unit: null, title: null });
-    await until('the chart over an integer column', () => document.querySelector('#panel-explorer .fig canvas'));
-    await sleep(500);
+    await sleep(900);
     await send('chart-int64', { canvas: rect(document.querySelector('#panel-explorer .fig canvas')) });
     useApp.getState().editChart(null);
     useApp.getState().setView('table');
@@ -148,18 +193,32 @@ async function main() {
 
   await step('edit', async () => {
     // Editing a cell makes it and everything downstream stale; running stale fixes that.
+    // The chart and the Explorer are watched across the re-run: both should update in place.
+    const grid = await until('the grid', () => document.querySelector<HTMLCanvasElement>('.grid-wrap canvas'));
+    grid.dataset.kept = 'yes';
+    const callsBefore = chartCalls;
+    const chartBefore = canvasText('#cell-c6 .fig canvas');
+
     await useApp.getState().act(api.setSource('c2', 'SELECT region, round(sum(amount)) AS revenue\nFROM sales_2026\nGROUP BY 1\nORDER BY 2 DESC\nLIMIT 3'));
     await sleep(500);
     await send('after-edit', { cells: cellInfo().map((c) => ({ id: c.id, state: c.state, head: c.head })), runStale: text(document.querySelector('.topbar .btn.primary')) });
     document.querySelector<HTMLElement>('.topbar .btn.primary')?.click();
     await waitForRun();
-    await send('after-rerun', cellInfo().filter((c) => c.id === 'c2' || c.id === 'c4' || c.id === 'c6'));
+    await sleep(500);
+    await send('after-rerun', {
+      cells: cellInfo().filter((c) => c.id === 'c2' || c.id === 'c4' || c.id === 'c6'),
+      chartCalls: [callsBefore, chartCalls],
+      cellChartChanged: chartBefore !== canvasText('#cell-c6 .fig canvas'),
+      gridKept: document.querySelector<HTMLElement>('.grid-wrap canvas')?.dataset.kept === 'yes',
+      foot: text(document.querySelector('.tableview .foot')),
+    });
   });
 
   await step('editor', async () => {
     const area = document.querySelector<HTMLElement>('#cell-c3 .cm-content');
     if (!area) throw new Error('no editor');
     area.focus();
+    await sleep(200);
     // Put the caret at the end of the code, then type a comment on a new line.
     const range = document.createRange();
     range.selectNodeContents(area);
@@ -172,26 +231,314 @@ async function main() {
       await send('typed', { supported: false });
       return;
     }
-    await until('the edit to reach the backend', () => document.querySelector('#cell-c3')?.classList.contains('g-stale'));
-    await send('typed', { code: text(document.querySelector('#cell-c3 .code')).slice(-40), head: text(document.querySelector('#cell-c3 .cellhead')) });
+    const stale = await until('the edit to reach the backend', () => document.querySelector('#cell-c3')?.classList.contains('g-stale'), 4000).catch(() => false);
+    if (!stale) {
+      await send('typed-debug', {
+        focused: document.activeElement === area,
+        shown: text(area).slice(-30),
+        source: useApp.getState().nb?.cells.find((c) => c.id === 'c3')?.source.slice(-30),
+        toasts: Array.from(document.querySelectorAll('.toast')).map(text),
+      });
+      throw new Error('the edit did not reach the backend');
+    }
+    await send('typed', { code: text(document.querySelector('#cell-c3 .code')).slice(-40), head: text(document.querySelector('#cell-c3 .cellhead')), active: useApp.getState().activeCell });
     area.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', metaKey: true, bubbles: true, cancelable: true }));
     await until('the keyboard run', () => document.querySelector('#cell-c3')?.classList.contains('g-ok'), 30000);
     await sleep(300);
     await send('keyboard-run', text(document.querySelector('#cell-c3 .cellhead')));
+
+    // Escape leaves the editor for the cell; the arrows then walk the notebook.
+    area.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await sleep(150);
+    const onCell = document.activeElement === document.querySelector('#cell-c3');
+    document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+    await sleep(150);
+    await send('command-mode', { onCell, movedTo: document.activeElement?.closest('.cell')?.getAttribute('data-id') });
   });
 
   await step('markdown', async () => {
     document.querySelector<HTMLElement>('#cell-c5 .md-view')?.click();
     const editor = await until('the markdown editor', () => document.querySelector<HTMLTextAreaElement>('#cell-c5 textarea'));
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(editor, '## Probe\n\nIt works.');
-    editor.dispatchEvent(new Event('input', { bubbles: true }));
-    editor.blur();
+    setValue(editor, '## Probe\n\nIt works.');
+    editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true, bubbles: true, cancelable: true }));
     await sleep(300);
-    await send('markdown', text(document.querySelector('#cell-c5 .md-view')));
+    await send('markdown', { rendered: text(document.querySelector('#cell-c5 .md-view')), editing: !!document.querySelector('#cell-c5 textarea') });
+  });
+
+  await step('cell-menu', async () => {
+    document.querySelector<HTMLElement>('#cell-c2 .cellhead button[aria-label="Cell actions"]')?.click();
+    const menu = await until('the cell menu', () => document.querySelector('.menu'));
+    await sleep(100);
+    await send('cell-menu', { items: Array.from(menu.querySelectorAll('.menu-item')).map(text), focus: text(document.activeElement) });
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await sleep(100);
+    await send('cell-menu-closed', { open: !!document.querySelector('.menu') });
+  });
+
+  await step('palette', async () => {
+    key({ key: 'k', metaKey: true });
+    const input = await until('the palette', () => document.querySelector<HTMLInputElement>('.palette-input'));
+    setValue(input, 'dark theme');
+    await sleep(150);
+    await send('palette', { items: Array.from(document.querySelectorAll('.palette-item')).map((el) => `${el.getAttribute('aria-selected')}:${text(el)}`) });
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    await sleep(250);
+    await send('palette-ran', { theme: document.documentElement.dataset.theme ?? null, open: !!document.querySelector('.palette') });
+    document.querySelector<HTMLElement>('[aria-label="Switch to light theme"]')?.click();
+    await sleep(100);
+  });
+
+  await step('toast', async () => {
+    await useApp.getState().act(api.setName('c2', 'not a name'));
+    await sleep(200);
+    await send('toast', { toasts: Array.from(document.querySelectorAll('.toast')).map((t) => `${t.className}: ${text(t)}`), status: text(document.querySelector('.status')) });
+    document.querySelector<HTMLElement>('.toast .iconbtn')?.click();
+    await sleep(100);
+    await send('toast-dismissed', { left: document.querySelectorAll('.toast').length });
+  });
+
+  await step('undo', async () => {
+    const count = () => cells().length;
+    const labels = () => [document.querySelector('button[aria-label^="Undo"]')?.getAttribute('aria-label'), document.querySelector('button[aria-label^="Redo"]')?.getAttribute('aria-label')];
+    const start = count();
+    document.querySelector<HTMLElement>('#cell-c3 .cellhead button[aria-label="Cell actions"]')?.click();
+    (await until('the cell menu', () => byText('.menu-item', 'Delete cell'))).click();
+    await until('the cell to go', () => count() === start - 1);
+    const deleted = { count: count(), labels: labels() };
+
+    key({ key: 'z', metaKey: true });
+    await until('the undo', () => count() === start);
+    const undone = { count: count(), labels: labels(), state: stateOf(document.querySelector('#cell-c3')!) };
+    key({ key: 'z', metaKey: true, shiftKey: true });
+    await until('the redo', () => count() === start - 1);
+    const redone = { count: count(), labels: labels() };
+    key({ key: 'z', metaKey: true });
+    await until('the second undo', () => count() === start);
+    await send('undo', { start, deleted, undone, redone, end: count() });
+  });
+
+  await step('move', async () => {
+    const before = order();
+    document.querySelector<HTMLElement>('#cell-c1 .cm-content')?.focus();
+    await sleep(100);
+    key({ key: 'ArrowDown', altKey: true });
+    await sleep(400);
+    const afterKey = order();
+    key({ key: 'ArrowUp', altKey: true });
+    await sleep(400);
+    const back = order();
+
+    // Drag the first cell to just below the second, away from the edges where the notebook scrolls by itself.
+    const grip = document.querySelector<HTMLElement>('#cell-c1 .grip')!;
+    const target = document.querySelector<HTMLElement>('#cell-c2')!.getBoundingClientRect();
+    grip.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, pointerId: 1, clientY: 120 }));
+    const geometry = cells().map((c) => [c.dataset.id, Math.round(c.getBoundingClientRect().top), Math.round(c.getBoundingClientRect().bottom)]);
+    window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 1, clientY: target.bottom - 2 }));
+    await sleep(150);
+    const line = rect(document.querySelector('.dropline'));
+    const dragging = document.querySelector('.cell.dragging')?.getAttribute('data-id');
+    window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 1, clientY: target.bottom - 2 }));
+    const atOnce = order();
+    await sleep(500);
+    const afterDrag = order();
+    const stored = useApp.getState().nb?.cells.map((c) => c.id);
+    await useApp.getState().act(api.moveCell('c1', 0));
+    await sleep(300);
+    await send('move', { before, afterKey, back, geometry, pointerY: Math.round(target.bottom - 2), dragging, line, atOnce, afterDrag, stored, end: order() });
+  });
+
+  await step('copy', async () => {
+    document.querySelector<HTMLElement>('#panel-explorer button[aria-label="Copy and export"]')?.click();
+    (await until('the copy menu', () => byText('.menu-item', 'Copy query as SQL'))).click();
+    await until('the copied query', () => copied.length > 0, 5000);
+    await send('copy', { text: copied[copied.length - 1] });
+
+    document.querySelector<HTMLElement>('#panel-explorer button[aria-label="Filter rows"]')?.click();
+    await until('the filter panel', () => document.querySelector('.filter-pop'));
+    await sleep(100);
+    await send('filter', { panel: rect(document.querySelector('.filter-pop')), toolbar: rect(document.querySelector('.toolbar')), focus: document.activeElement?.getAttribute('aria-label') });
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await sleep(100);
+    await send('filter-closed', { open: !!document.querySelector('.filter-pop') });
+
+    await until('the grid', () => document.querySelector('.grid-wrap canvas'));
+    const scroller = document.querySelector<HTMLElement>('.grid-wrap .dvn-scroller')!;
+    const box = scroller.getBoundingClientRect();
+    scroller.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: box.left + 120, clientY: box.top + 14, button: 2 }));
+    const columnMenu = await until('the column menu', () => document.querySelector('[aria-label="Column actions"]'), 5000);
+    await sleep(100);
+    await send('column-menu', { items: Array.from(columnMenu.querySelectorAll('.menu-item')).map(text) });
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await sleep(100);
+    await send('column-menu-closed', { open: !!document.querySelector('[aria-label="Column actions"]') });
+
+    byText('#panel-explorer .seg button', 'Profile')?.click();
+    const topValue = await until('a common value', () => document.querySelector<HTMLElement>('#panel-explorer .topval'));
+    const label = text(topValue);
+    topValue.click();
+    await until('the filtered table', () => document.querySelector('.toolbar .chip'));
+    await sleep(200);
+    await send('profile-filter', { label, chip: text(document.querySelector('.toolbar .chip')), foot: text(document.querySelector('.tableview .foot')) });
+    document.querySelector<HTMLElement>('.toolbar .chip button')?.click();
+    await sleep(200);
+    await send('profile-filter-removed', { chips: document.querySelectorAll('.toolbar .chip').length });
+
+    copied.length = 0;
+    document.querySelector<HTMLElement>('#panel-explorer button[aria-label="Copy and export"]')?.click();
+    (await until('the copy menu', () => byText('.menu-item', 'Copy all as TSV'))).click();
+    await until('the copied rows', () => copied.length > 0, 8000);
+    await send('copy-tsv', { lines: copied[copied.length - 1].split('\n').length, head: copied[copied.length - 1].split('\n').slice(0, 2) });
+  });
+
+  await step('find', async () => {
+    key({ key: 'f', metaKey: true });
+    const input = await until('the find box', () => document.querySelector<HTMLInputElement>('.findbar input'));
+    setValue(input, 'sales');
+    await sleep(200);
+    const count = text(document.querySelector('.find-count'));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    await sleep(200);
+    await send('find', { count, next: text(document.querySelector('.find-count')), focusStays: document.activeElement === input });
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await sleep(100);
+    await send('find-closed', { open: !!document.querySelector('.findbar') });
+  });
+
+  await step('shortcuts', async () => {
+    key({ key: '/', metaKey: true });
+    const sheet = await until('the shortcut sheet', () => document.querySelector('.sheet'), 5000);
+    await sleep(100);
+    await send('shortcuts', { title: text(sheet.querySelector('h2')), rows: sheet.querySelectorAll('dl div').length });
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await sleep(100);
+    await send('shortcuts-closed', { open: !!document.querySelector('.sheet') });
+  });
+
+  await step('multiselect', async () => {
+    const start = order();
+    document.querySelector<HTMLElement>('#cell-c1')?.focus();
+    await sleep(100);
+    for (let i = 0; i < 2; i++) {
+      document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', shiftKey: true, bubbles: true, cancelable: true }));
+      await sleep(150);
+    }
+    const selected = document.querySelectorAll('.cell.selected').length;
+    const bar = text(document.querySelector('.bulkbar'));
+    document.querySelector<HTMLElement>('.bulkbar button[aria-label="Move down"]')?.click();
+    await sleep(500);
+    const moved = order();
+    key({ key: 'z', metaKey: true });
+    await sleep(500);
+    await send('multiselect', { selected, bar, moved, undone: order(), start });
+    useApp.getState().setSelected([]);
+  });
+
+  await step('add-above', async () => {
+    const before = cells().length;
+    await useApp.getState().act(api.addCell('sql', { before: 'c1' }));
+    await sleep(300);
+    await send('add-above', { first: cells()[0]?.dataset.id, count: cells().length - before });
+    await useApp.getState().act(api.deleteCell(cells()[0].dataset.id!));
+  });
+
+  await step('focus-pane', async () => {
+    key({ key: '1', metaKey: true });
+    await sleep(300);
+    const onSearch = document.activeElement === document.querySelector('.src-search input');
+    key({ key: '3', metaKey: true });
+    await sleep(300);
+    await send('focus-pane', { onSearch, onExplorer: !!document.activeElement?.closest('#panel-explorer') });
+  });
+
+  await step('sources', async () => {
+    const input = document.querySelector<HTMLInputElement>('.src-search input')!;
+    input.focus();
+    setValue(input, 'monthly');
+    await sleep(150);
+    await send('sources-search', { sections: Array.from(document.querySelectorAll('#panel-sources .sec')).map((s) => `${text(s.querySelector('.sec-head'))} open=${s.querySelector('.sec-head')?.getAttribute('aria-expanded')} rows=${s.querySelectorAll('.row').length}`) });
+    setValue(input, '');
+    await sleep(100);
+
+    document.querySelector<HTMLElement>('#panel-sources .colhead .iconbtn')?.click();
+    await until('the sources rail', () => document.querySelector('#panel-sources .rail'));
+    const railButtons = Array.from(document.querySelectorAll('#panel-sources .rail button')).map((b) => b.getAttribute('aria-label'));
+    document.querySelector<HTMLElement>('#panel-sources .rail button[aria-label="Show Catalog"]')?.click();
+    await until('the sources pane', () => document.querySelector('#sec-catalog .row'));
+    await sleep(300);
+    await send('sources-rail', { railButtons, catalogOpen: document.querySelector('#sec-catalog .sec-head')?.getAttribute('aria-expanded'), rows: document.querySelectorAll('#sec-catalog .row').length, firstRow: text(document.querySelector('#sec-catalog .row')) });
+
+    const count = cells().length;
+    document.querySelector<HTMLElement>('#sec-catalog .row-menu')?.click();
+    (await until('the row menu', () => byText('.menu-item', 'Query'))).click();
+    await until('the new query cell', () => cells().length === count + 1);
+    await sleep(400);
+    const added = cells()[cells().length - 1];
+    await send('sources-query', { id: added.dataset.id, code: text(added.querySelector('.code')), head: text(added.querySelector('.cellhead')) });
+    await useApp.getState().act(api.deleteCell(added.dataset.id!));
+  });
+
+  await step('file-view', async () => {
+    document.querySelector<HTMLElement>('#sec-files .row-main')?.click();
+    await until('the file as a table', () => Array.from(document.querySelectorAll('.exp-tabs .tab')).some((t) => text(t) === 'sales'));
+    await until('the grid', () => document.querySelector('.grid-wrap canvas'));
+    await sleep(600);
+    await send('file-view', { tabs: Array.from(document.querySelectorAll('.exp-tabs .tab')).map(text), foot: text(document.querySelector('.tableview .foot')) });
+    useApp.getState().unpin('sales');
+    useApp.getState().selectPin('sales_2026');
+  });
+
+  await step('connection-form', async () => {
+    const head = document.querySelector<HTMLElement>('#sec-connections .sec-head');
+    if (head?.getAttribute('aria-expanded') === 'false') head.click();
+    const button = await until('the add button', () => byText('#sec-connections .btn', 'Add connection'), 5000).catch(() => null);
+    if (!button) {
+      await send('connection-form-missing', { expanded: head?.getAttribute('aria-expanded'), sections: Array.from(document.querySelectorAll('#panel-sources .sec-head')).map(text) });
+      return;
+    }
+    button.click();
+    const form = await until('the connection form', () => document.querySelector('form.dialog'), 5000);
+    await sleep(100);
+    const fields = () => Array.from(form.querySelectorAll('.field > span:first-child')).map(text);
+    const fileFields = fields();
+    setValue(form.querySelector('select')!, 'postgres');
+    await sleep(100);
+    await send('connection-form', { title: text(form.querySelector('h2')), fileFields, postgresFields: fields() });
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await sleep(100);
+    await send('connection-form-closed', { open: !!document.querySelector('form.dialog') });
+  });
+
+  await step('window', async () => {
+    const { getCurrentWindow } = await import('@tauri-apps/api/window');
+    await send('window', { platform: document.documentElement.dataset.platform ?? null, title: await getCurrentWindow().title(), brand: rect(document.querySelector('.brand')) });
+  });
+
+  await step('dirty-close', async () => {
+    const tab = document.querySelector<HTMLElement>('.nbtab.on')!;
+    const dirty = text(tab);
+    tab.querySelector<HTMLElement>('.tabclose')?.click();
+    const dialog = await until('the save dialog', () => document.querySelector('.dialog'));
+    await sleep(100);
+    await send('dirty-close', { dirty, title: text(dialog.querySelector('h2')), actions: Array.from(dialog.querySelectorAll('button')).map(text), focus: text(document.activeElement) });
+    byText('.dialog .btn', 'Cancel')?.click();
+    await sleep(150);
+    await send('dirty-close-cancelled', { tabs: document.querySelectorAll('.nbtab').length, dialog: !!document.querySelector('.dialog') });
+  });
+
+  await step('quit-guard', async () => {
+    // What the backend sends when the window is asked to close with unsaved work in it.
+    const { emit } = await import('@tauri-apps/api/event');
+    await emit('app://quit-requested');
+    const dialog = await until('the quit dialog', () => document.querySelector('.dialog'), 5000);
+    await sleep(100);
+    await send('quit-guard', { title: text(dialog.querySelector('h2')), body: text(dialog.querySelector('p')), actions: Array.from(dialog.querySelectorAll('button')).map(text) });
+    byText('.dialog .btn', 'Cancel')?.click();
+    await sleep(150);
+    await send('quit-guard-cancelled', { dialog: !!document.querySelector('.dialog') });
   });
 
   await step('collapse', async () => {
-    document.querySelector<HTMLElement>('#panel-sources .iconbtn')?.click();
+    document.querySelector<HTMLElement>('#panel-sources .colhead .iconbtn')?.click();
     await until('the sources rail', () => document.querySelector('#panel-sources .rail'));
     await sleep(400);
     await send('collapsed-left', panels());
@@ -213,25 +560,21 @@ async function main() {
       const id = view.cells[view.cells.length - 1].id;
       const cell = () => document.querySelector(`#cell-${id}`);
       await useApp.getState().act(api.setSource(id, source));
-      document.querySelector<HTMLElement>(`#cell-${id} .runbtn`)?.click();
-      await until(`the ${kind} cell to start`, () => cell()?.classList.contains('g-run'));
+      (await until(`the ${kind} cell's run button`, () => document.querySelector<HTMLElement>(`#cell-${id} .runbtn`))).click();
+      await until(`the ${kind} cell to start`, () => isRunning(cell()));
       await sleep(600);
       byText('.topbar .btn', 'Stop')?.click();
-      await until(`the ${kind} cell to stop`, () => !cell()?.classList.contains('g-run'), 30000);
+      await until(`the ${kind} cell to stop`, () => !isRunning(cell()), 30000);
       await sleep(300);
-      await send(`stop-${kind}`, { head: text(cell()?.querySelector('.cellhead') ?? null), error: text(cell()?.querySelector('.cellerror') ?? null) });
+      await send(`stop-${kind}`, { head: text(cell()?.querySelector('.cellhead') ?? null), error: text(cell()?.querySelector('.cellerror') ?? null), status: text(document.querySelector('.status')) });
     }
   });
 
-  await step('density-theme', async () => {
-    byText('.topbar .seg button', 'Comfortable')?.click();
-    await sleep(300);
-    await send('comfortable', { density: document.documentElement.dataset.density, rowHeight: rect(document.querySelector('#panel-sources .row'))?.[3] });
-    byText('.topbar .seg button', 'Compact')?.click();
-    document.querySelector<HTMLElement>('.topbar .btn.icon')?.click();
+  await step('theme', async () => {
+    document.querySelector<HTMLElement>('[aria-label="Switch to dark theme"]')?.click();
     await sleep(300);
     await send('theme', { theme: document.documentElement.dataset.theme, page: getComputedStyle(document.documentElement).getPropertyValue('--page').trim() });
-    document.querySelector<HTMLElement>('.topbar .btn.icon')?.click();
+    document.querySelector<HTMLElement>('[aria-label="Switch to light theme"]')?.click();
   });
 }
 

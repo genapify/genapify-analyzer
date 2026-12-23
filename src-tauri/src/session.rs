@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::engine::Engine;
-use crate::notebook::{build_graph, Cell, CellKind, CellState, CellView, Graph, Notebook, NotebookTab, NotebookView};
-use crate::project::Project;
+use crate::history::{Change, Entry, History};
+use crate::notebook::{build_graph, Cell, CellKind, CellState, CellView, Graph, HistoryLabel, Notebook, NotebookTab, NotebookView};
+use crate::project::{Connection, Project};
 use crate::sidecar::{PythonInfo, Sidecar};
 
 pub struct OpenNotebook {
@@ -18,6 +19,7 @@ pub struct OpenNotebook {
     pub graph: Graph,
     /// Tables each Python cell currently exposes to the engine.
     pub registered: HashMap<String, Vec<String>>,
+    pub history: History,
 }
 
 impl OpenNotebook {
@@ -36,6 +38,7 @@ impl OpenNotebook {
             dirty: false,
             graph: Graph::default(),
             registered: HashMap::new(),
+            history: History::default(),
         };
         open.refresh();
         open
@@ -61,6 +64,8 @@ impl OpenNotebook {
 #[derive(Default)]
 pub struct Workspace {
     pub project: Option<Project>,
+    /// The databases attached to the project, in the order they were added.
+    pub connections: Vec<Connection>,
     pub notebooks: Vec<OpenNotebook>,
     pub active: usize,
     pub cancel: Arc<AtomicBool>,
@@ -120,6 +125,8 @@ impl AppState {
             running: ws.running,
             tabs,
             active: ws.active,
+            undo: history_label(nb, nb.history.undo_entry()),
+            redo: history_label(nb, nb.history.redo_entry()),
         }
     }
 
@@ -127,4 +134,17 @@ impl AppState {
     pub fn emit(&self) {
         (self.notify)(self.view());
     }
+}
+
+/// What the undo or redo button says for the step on top of a stack.
+fn history_label(nb: &OpenNotebook, entry: Option<&Entry>) -> Option<HistoryLabel> {
+    let entry = entry?;
+    let label = match entry.change {
+        Change::Source => match entry.cell.as_deref().and_then(|id| nb.index_of(id)) {
+            Some(i) => format!("typing in cell {}", i + 1),
+            None => "typing".to_string(),
+        },
+        other => other.label(entry.count),
+    };
+    Some(HistoryLabel { label, text: entry.change.is_text() })
 }

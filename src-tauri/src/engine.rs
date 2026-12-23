@@ -23,6 +23,11 @@ pub fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// Quotes a table name from the catalog, which may be qualified as database.schema.table.
+pub fn quote_name(name: &str) -> String {
+    name.split('.').map(quote_ident).collect::<Vec<_>>().join(".")
+}
+
 /// Whether a name can be used as a table name without quoting.
 pub fn is_identifier(name: &str) -> bool {
     !name.is_empty()
@@ -44,9 +49,12 @@ pub struct ColumnInfo {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CatalogItem {
+    /// Unqualified for the app's own tables, otherwise database.schema.table.
     pub name: String,
     pub kind: String,
     pub rows: Option<i64>,
+    /// The attached database a table belongs to, unless it is one of the app's own.
+    pub database: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -89,7 +97,7 @@ pub struct TableQuery {
 }
 
 /// What a chart cell shows. The engine turns it into one aggregated query.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChartSpec {
     pub source: String,
     #[serde(default = "bar")]
@@ -224,46 +232,85 @@ impl Engine {
         Ok(())
     }
 
+    /// Everything that can be queried: the app's own tables and views, and those of attached databases.
     pub fn catalog(&self) -> Result<Vec<CatalogItem>> {
-        let sql = "SELECT name, kind, rows FROM (
-            SELECT table_name AS name, 'table' AS kind, estimated_size AS rows
-              FROM duckdb_tables() WHERE schema_name = 'main' AND NOT internal AND NOT starts_with(table_name, '_')
+        let sql = "SELECT database_name, schema_name, name, kind, rows FROM (
+            SELECT database_name, schema_name, table_name AS name, 'table' AS kind, estimated_size AS rows
+              FROM duckdb_tables() WHERE NOT internal AND database_name NOT IN ('system', 'temp') AND NOT starts_with(table_name, '_')
             UNION ALL
-            SELECT view_name AS name, 'view' AS kind, NULL AS rows
-              FROM duckdb_views() WHERE schema_name = 'main' AND NOT internal AND NOT starts_with(view_name, '_')
+            SELECT database_name, schema_name, view_name AS name, 'view' AS kind, NULL AS rows
+              FROM duckdb_views() WHERE NOT internal AND database_name NOT IN ('system', 'temp') AND NOT starts_with(view_name, '_')
         ) ORDER BY name";
         let (_, batches) = self.query(sql, &[])?;
         let mut out = Vec::new();
         for b in &batches {
-            let names = b.column(0).as_any().downcast_ref::<StringArray>().ok_or("unexpected catalog type")?;
-            let kinds = b.column(1).as_any().downcast_ref::<StringArray>().ok_or("unexpected catalog type")?;
-            let rows = b.column(2).as_any().downcast_ref::<Int64Array>();
+            let databases = b.column(0).as_any().downcast_ref::<StringArray>().ok_or("unexpected catalog type")?;
+            let schemas = b.column(1).as_any().downcast_ref::<StringArray>().ok_or("unexpected catalog type")?;
+            let names = b.column(2).as_any().downcast_ref::<StringArray>().ok_or("unexpected catalog type")?;
+            let kinds = b.column(3).as_any().downcast_ref::<StringArray>().ok_or("unexpected catalog type")?;
+            let rows = b.column(4).as_any().downcast_ref::<Int64Array>();
             for i in 0..b.num_rows() {
+                let (database, schema) = (databases.value(i), schemas.value(i));
+                let own = database == "memory" && schema == "main";
                 out.push(CatalogItem {
-                    name: names.value(i).to_string(),
+                    name: if own { names.value(i).to_string() } else { format!("{database}.{schema}.{}", names.value(i)) },
                     kind: kinds.value(i).to_string(),
                     rows: rows.filter(|r| !r.is_null(i)).map(|r| r.value(i)),
+                    database: if own { None } else { Some(database.to_string()) },
                 });
             }
         }
         Ok(out)
     }
 
+    /// The names of the attached databases.
+    pub fn attached(&self) -> Result<Vec<String>> {
+        let (_, batches) = self.query("SELECT database_name FROM duckdb_databases() WHERE NOT internal AND database_name NOT IN ('memory', 'system', 'temp')", &[])?;
+        let mut out = Vec::new();
+        for b in &batches {
+            let names = b.column(0).as_any().downcast_ref::<StringArray>().ok_or("unexpected catalog type")?;
+            for i in 0..b.num_rows() {
+                out.push(names.value(i).to_string());
+            }
+        }
+        Ok(out)
+    }
+
+    /// The tables and views in the app's own database, as (name, kind). Cells put their results here.
+    pub fn own_objects(&self) -> Result<Vec<(String, String)>> {
+        let sql = "SELECT table_name AS name, 'table' AS kind FROM duckdb_tables() WHERE database_name = 'memory' AND schema_name = 'main' AND NOT internal
+            UNION ALL
+            SELECT view_name AS name, 'view' AS kind FROM duckdb_views() WHERE database_name = 'memory' AND schema_name = 'main' AND NOT internal";
+        let (_, batches) = self.query(sql, &[])?;
+        let mut out = Vec::new();
+        for b in &batches {
+            let names = b.column(0).as_any().downcast_ref::<StringArray>().ok_or("unexpected catalog type")?;
+            let kinds = b.column(1).as_any().downcast_ref::<StringArray>().ok_or("unexpected catalog type")?;
+            for i in 0..b.num_rows() {
+                out.push((names.value(i).to_string(), kinds.value(i).to_string()));
+            }
+        }
+        Ok(out)
+    }
+
     pub fn table_info(&self, name: &str) -> Result<TableInfo> {
-        let q = quote_ident(name);
-        let rows = self.scalar_u64(&format!("SELECT count(*) FROM {q}"))?;
-        let (schema, _) = self.query(&format!("SELECT * FROM {q} LIMIT 0"), &[])?;
-        let columns = schema
+        let rows = self.scalar_u64(&format!("SELECT count(*) FROM {}", quote_name(name)))?;
+        Ok(TableInfo { name: name.to_string(), rows, columns: self.table_columns(name)? })
+    }
+
+    /// A table's columns, without counting its rows.
+    pub fn table_columns(&self, name: &str) -> Result<Vec<ColumnInfo>> {
+        let (schema, _) = self.query(&format!("SELECT * FROM {} LIMIT 0", quote_name(name)), &[])?;
+        Ok(schema
             .fields()
             .iter()
             .map(|f| ColumnInfo { name: f.name().clone(), data_type: f.data_type().to_string() })
-            .collect();
-        Ok(TableInfo { name: name.to_string(), rows, columns })
+            .collect())
     }
 
     /// A window of rows for the grid. Sorting and filtering are pushed down.
     pub fn fetch(&self, q: &TableQuery) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-        let mut sql = format!("SELECT * FROM {}", quote_ident(&q.name));
+        let mut sql = format!("SELECT * FROM {}", quote_name(&q.name));
         if !q.filters.is_empty() {
             let preds: Vec<String> = q.filters.iter().map(filter_sql).collect();
             sql.push_str(" WHERE ");
@@ -278,7 +325,7 @@ impl Engine {
 
     /// How many rows the table has once the filters are applied.
     pub fn count(&self, q: &TableQuery) -> Result<u64> {
-        let mut sql = format!("SELECT count(*) FROM {}", quote_ident(&q.name));
+        let mut sql = format!("SELECT count(*) FROM {}", quote_name(&q.name));
         if !q.filters.is_empty() {
             let preds: Vec<String> = q.filters.iter().map(filter_sql).collect();
             sql.push_str(" WHERE ");
@@ -293,7 +340,7 @@ impl Engine {
     }
 
     pub fn profile(&self, name: &str) -> Result<Vec<ColumnProfile>> {
-        let (_, batches) = self.query(&format!("SUMMARIZE {}", quote_ident(name)), &[])?;
+        let (_, batches) = self.query(&format!("SUMMARIZE {}", quote_name(name)), &[])?;
         let mut out = Vec::new();
         for b in &batches {
             for i in 0..b.num_rows() {
@@ -320,7 +367,7 @@ impl Engine {
 
     /// Twelve equal-width bins for numbers and dates, the most frequent values otherwise.
     fn distribution(&self, table: &str, column: &str, ctype: &str) -> Result<(Vec<u64>, Vec<(String, u64)>)> {
-        let t = quote_ident(table);
+        let t = quote_name(table);
         let c = quote_ident(column);
         let lower = ctype.to_lowercase();
         let numeric = ["int", "float", "double", "decimal", "real"].iter().any(|k| lower.contains(k));
@@ -406,7 +453,7 @@ fn filter_sql(f: &Filter) -> String {
 }
 
 fn chart_sql(spec: &ChartSpec) -> String {
-    let t = quote_ident(&spec.source);
+    let t = quote_name(&spec.source);
     let x = quote_ident(&spec.x);
     let unit = spec.time_unit.as_deref().filter(|u| !u.is_empty() && *u != "none");
     let xexpr = match unit {

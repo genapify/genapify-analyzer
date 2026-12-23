@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::engine::{quote_literal, ChartSpec, Engine};
 use crate::notebook::{Cell, CellKind, Notebook};
@@ -19,6 +19,7 @@ pub struct Project {
     pub name: String,
     pub notebooks: Vec<String>,
     pub files: Vec<ProjectFile>,
+    pub connections: Vec<Connection>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -26,6 +27,62 @@ pub struct ProjectFile {
     pub name: String,
     pub path: String,
     pub size: u64,
+    /// The name the engine knows this file by, when it can read the format.
+    pub view: Option<String>,
+}
+
+/// A database attached to the project. Only file databases are kept; a Postgres
+/// string is asked for each time, so no password is written to disk.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Connection {
+    pub name: String,
+    /// `sqlite` or `duckdb`, or `postgres` for one that is not kept.
+    pub kind: String,
+    /// The file, relative to the project folder when it is inside it. Empty for `postgres`.
+    pub path: String,
+}
+
+const CONNECTIONS_FILE: &str = "connections.json";
+
+/// The file databases the project remembers. A missing or unreadable file means none.
+pub fn load_connections(dir: &Path) -> Vec<Connection> {
+    let Ok(text) = fs::read_to_string(dir.join(CONNECTIONS_FILE)) else { return Vec::new() };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+pub fn save_connections(dir: &Path, connections: &[Connection]) -> Result<()> {
+    let file = dir.join(CONNECTIONS_FILE);
+    // A project without connections has no file.
+    if connections.is_empty() {
+        return match fs::remove_file(&file) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!("cannot remove {CONNECTIONS_FILE}: {err}")),
+        };
+    }
+    let text = serde_json::to_string_pretty(connections).map_err(|e| e.to_string())?;
+    fs::write(file, text).map_err(|e| format!("cannot write {CONNECTIONS_FILE}: {e}"))
+}
+
+/// The DuckDB function that reads a data file, by extension.
+pub fn reader_for(file: &str) -> Option<&'static str> {
+    let ext = Path::new(file).extension().and_then(|e| e.to_str())?.to_lowercase();
+    match ext.as_str() {
+        "csv" | "tsv" => Some("read_csv_auto"),
+        "parquet" => Some("read_parquet"),
+        "json" | "jsonl" => Some("read_json_auto"),
+        _ => None,
+    }
+}
+
+/// The name a data file is queried by: its name without the extension.
+pub fn view_name(file: &str) -> Option<String> {
+    let stem = Path::new(file).file_stem()?.to_str()?;
+    // The catalog hides names that start with an underscore, and a dot would read as a qualifier.
+    if stem.is_empty() || stem.starts_with('_') || stem.contains('.') {
+        return None;
+    }
+    Some(stem.to_string())
 }
 
 pub fn scan(dir: &Path) -> Result<Project> {
@@ -43,6 +100,7 @@ pub fn scan(dir: &Path) -> Result<Project> {
             notebooks.push(name);
         } else if DATA_EXTS.contains(&ext.as_str()) {
             files.push(ProjectFile {
+                view: reader_for(&name).and_then(|_| view_name(&name)),
                 name,
                 path: path.to_string_lossy().to_string(),
                 size: entry.metadata().map(|m| m.len()).unwrap_or(0),
@@ -52,7 +110,7 @@ pub fn scan(dir: &Path) -> Result<Project> {
     notebooks.sort();
     files.sort_by(|a, b| a.name.cmp(&b.name));
     let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| dir.to_string_lossy().to_string());
-    Ok(Project { path: dir.to_string_lossy().to_string(), name, notebooks, files })
+    Ok(Project { path: dir.to_string_lossy().to_string(), name, notebooks, files, connections: load_connections(dir) })
 }
 
 pub fn load_notebook(path: &Path) -> Result<Notebook> {

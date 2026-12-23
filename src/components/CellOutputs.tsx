@@ -1,13 +1,18 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import DOMPurify from 'dompurify';
 import type { Table } from 'apache-arrow';
 
+import * as actions from '../lib/actions';
 import { cellText, cellValue, formatInt, isNumericType, token } from '../lib/format';
 import { api } from '../lib/ipc';
 import type { Cell, Output } from '../lib/types';
+import { useDark } from '../lib/useDark';
 import { useApp } from '../store/app';
+import { Loading } from './ui';
 
 const PREVIEW_ROWS = 5;
+/** How tall printed output is before it is cut off, in pixels. Matches `.out-text` in the stylesheet. */
+const TEXT_CAP = 240;
 
 export function CellOutputs({ cell }: { cell: Cell }) {
   if (!cell.outputs.length) return null;
@@ -26,7 +31,7 @@ function OutputView({ output, stamp }: { output: Output; stamp: number | null })
     case 'table':
       return <TablePreview output={output} stamp={stamp} />;
     case 'text':
-      return <pre className="out-text">{output.text}</pre>;
+      return <LongText text={output.text} />;
     case 'html':
       return <div className="out-html" dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(output.html) }} />;
     case 'image':
@@ -39,14 +44,58 @@ function OutputView({ output, stamp }: { output: Output; stamp: number | null })
       return <PlotlyFigure spec={output.spec} />;
     case 'error':
       return (
-        <div className="errbox">
-          <strong>
-            {output.ename}: {output.evalue}
-          </strong>
-          {output.traceback.length > 0 && <pre>{output.traceback.join('\n')}</pre>}
+        <div className="out out-error">
+          <div className="errbox">
+            <strong>
+              {output.ename}: {output.evalue}
+            </strong>
+            {output.traceback.length > 0 && <pre>{output.traceback.join('\n')}</pre>}
+          </div>
+          <div className="foot">
+            <span className="sp" />
+            <button className="link" type="button" onClick={() => void actions.copy([`${output.ename}: ${output.evalue}`, ...output.traceback].join('\n'), 'Error')}>
+              Copy
+            </button>
+          </div>
         </div>
       );
   }
+}
+
+/** Printed output. Long output is cut to a few lines until it is asked for in full. */
+function LongText({ text }: { text: string }) {
+  const ref = useRef<HTMLPreElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [overflows, setOverflows] = useState(false);
+
+  // Measured with the cap on, whatever state the output is in, so the toggle survives a re-run.
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const before = el.style.maxHeight;
+    el.style.maxHeight = `${TEXT_CAP}px`;
+    setOverflows(el.scrollHeight > el.clientHeight + 1);
+    el.style.maxHeight = before;
+  }, [text]);
+
+  return (
+    <div className="out out-text-wrap">
+      <pre ref={ref} className={`out-text ${expanded ? 'expanded' : ''}`}>
+        {text}
+      </pre>
+      <div className="foot">
+        <span className="sp" />
+        {overflows && (
+          <button className="link" type="button" onClick={() => setExpanded((was) => !was)}>
+            {expanded ? 'Show less' : 'Show more'}
+          </button>
+        )}
+        <button className="link" type="button" onClick={() => void actions.copy(text, 'Output')}>
+          Copy
+        </button>
+      </div>
+    </div>
+  );
 }
 
 /** The first few rows of a result, with a link that pins the whole table to the Explorer. */
@@ -71,7 +120,7 @@ function TablePreview({ output, stamp }: { output: Extract<Output, { type: 'tabl
 
   return (
     <div className="out">
-      {error ? <p className="hint">{error}</p> : table ? <MiniTable table={table} /> : <p className="hint">Loading…</p>}
+      {error ? <p className="hint">{error}</p> : table ? <MiniTable table={table} /> : <Loading label="Loading rows" />}
       <div className="foot">
         <span className="num">
           {formatInt(output.rows)} rows × {output.columns.length} columns
@@ -137,14 +186,14 @@ function VegaLiteFigure({ spec }: { spec: unknown }) {
     };
   }, [spec]);
 
-  if (error) return <p className="hint">{error}</p>;
+  if (error) return <p className="hint error-text">{error}</p>;
   return <div className="fig" ref={ref} />;
 }
 
 /** A Plotly figure. The library is large, so it is only loaded when one appears. */
 function PlotlyFigure({ spec }: { spec: unknown }) {
   const ref = useRef<HTMLDivElement>(null);
-  const dark = useApp((s) => s.prefs.theme);
+  const dark = useDark();
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -169,6 +218,6 @@ function PlotlyFigure({ spec }: { spec: unknown }) {
     };
   }, [spec, dark]);
 
-  if (error) return <p className="hint">{error}</p>;
+  if (error) return <p className="hint error-text">{error}</p>;
   return <div className="fig" ref={ref} />;
 }

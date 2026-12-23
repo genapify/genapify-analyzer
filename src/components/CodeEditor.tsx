@@ -3,11 +3,12 @@ import CodeMirror from '@uiw/react-codemirror';
 import { python } from '@codemirror/lang-python';
 import { PostgreSQL, sql } from '@codemirror/lang-sql';
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
+import { search } from '@codemirror/search';
 import { Prec } from '@codemirror/state';
-import { EditorView, keymap } from '@codemirror/view';
+import { EditorView, keymap, placeholder } from '@codemirror/view';
 import { tags as t } from '@lezer/highlight';
 
-import { isDark } from '../lib/theme';
+import { enterCell } from '../lib/cells';
 import type { Cell } from '../lib/types';
 import { useDraft } from '../lib/useDraft';
 import { useApp } from '../store/app';
@@ -36,10 +37,31 @@ const highlight = (keyword: string) =>
     { tag: t.operator, color: 'var(--ink-2)' },
   ]);
 
+/** From the first or last line, an arrow key moves to the cell above or below. */
+function leave(view: EditorView, step: -1 | 1): boolean {
+  const { from, to } = view.state.selection.main;
+  if (from !== to) return false;
+  const line = view.state.doc.lineAt(from).number;
+  if (step < 0 ? line !== 1 : line !== view.state.doc.lines) return false;
+  const cell = view.dom.closest<HTMLElement>('.cell');
+  const target = document.querySelector<HTMLElement>(`.cell[data-index="${Number(cell?.dataset.index ?? -1) + step}"]`);
+  if (!target) return false;
+  target.scrollIntoView({ block: 'nearest' });
+  enterCell(target);
+  return true;
+}
+
+/** Escape leaves the editor for the cell itself, where the arrows walk the notebook. */
+function toCell(view: EditorView): boolean {
+  if (view.dom.querySelector('.cm-tooltip-autocomplete')) return false;
+  view.contentDOM.blur();
+  view.dom.closest<HTMLElement>('.cell')?.focus();
+  return true;
+}
+
 export function CodeEditor({ cell, onRun, onNext }: { cell: Cell; onRun: () => void; onNext: () => void }) {
   const { draft, change, flush } = useDraft(cell.id, cell.source);
   const schema = useApp((s) => s.schema);
-  const dark = useApp((s) => isDark(s.prefs.theme));
   const isSql = cell.kind === 'sql';
 
   // Keep the key handlers stable so typing does not rebuild the editor.
@@ -49,6 +71,10 @@ export function CodeEditor({ cell, onRun, onNext }: { cell: Cell; onRun: () => v
   const extensions = useMemo(() => {
     const ext = [
       base,
+      EditorView.lineWrapping,
+      // No panel and no keys: the notebook's own find box drives this, and every editor shows the same matches.
+      search({ top: false }),
+      placeholder(isSql ? 'Write SQL' : 'Write Python'),
       syntaxHighlighting(highlight(isSql ? 'var(--sql)' : 'var(--py)')),
       Prec.high(
         keymap.of([
@@ -68,13 +94,32 @@ export function CodeEditor({ cell, onRun, onNext }: { cell: Cell; onRun: () => v
               return true;
             },
           },
+          { key: 'Escape', run: toCell },
+          { key: 'ArrowUp', run: (view) => leave(view, -1) },
+          { key: 'ArrowDown', run: (view) => leave(view, 1) },
         ]),
       ),
     ];
     if (isSql) ext.push(sql({ dialect: PostgreSQL, schema: { main: schema }, upperCaseKeywords: true }));
     else ext.push(python());
     return ext;
-  }, [isSql, schema, dark]);
+  }, [isSql, schema]);
+
+  // A stable object: the editor is reconfigured whenever this one changes identity, which would be on every keystroke.
+  const basicSetup = useMemo(
+    () => ({
+      lineNumbers: false,
+      foldGutter: false,
+      highlightActiveLine: false,
+      highlightSelectionMatches: false,
+      autocompletion: true,
+      bracketMatching: true,
+      closeBrackets: true,
+      indentOnInput: true,
+      searchKeymap: false,
+    }),
+    [],
+  );
 
   return (
     <CodeMirror
@@ -84,17 +129,7 @@ export function CodeEditor({ cell, onRun, onNext }: { cell: Cell; onRun: () => v
       onBlur={flush}
       extensions={extensions}
       theme="none"
-      basicSetup={{
-        lineNumbers: false,
-        foldGutter: false,
-        highlightActiveLine: false,
-        highlightSelectionMatches: false,
-        autocompletion: true,
-        bracketMatching: true,
-        closeBrackets: true,
-        indentOnInput: true,
-        searchKeymap: false,
-      }}
+      basicSetup={basicSetup}
     />
   );
 }

@@ -52,6 +52,21 @@ export function cellText(value: unknown): string {
   return String(value);
 }
 
+/** A value as it would be written to a file or a spreadsheet: no thousands separators. */
+export function rawText(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'bigint' || typeof value === 'number') return String(value);
+  if (value instanceof Date) {
+    const iso = value.toISOString();
+    const midnight = value.getUTCHours() === 0 && value.getUTCMinutes() === 0 && value.getUTCSeconds() === 0;
+    return midnight ? iso.slice(0, 10) : iso.slice(0, 19).replace('T', ' ');
+  }
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  if (typeof value === 'string') return value;
+  if (value instanceof Uint8Array) return `[${value.length} bytes]`;
+  return String(value);
+}
+
 /** A number for charts and sorting; `null` for anything that is not numeric. */
 export function cellNumber(value: unknown): number | null {
   if (typeof value === 'number') return value;

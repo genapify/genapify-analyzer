@@ -37,6 +37,16 @@ export function IconButton({ label, onClick, children }: { label: string; onClic
   );
 }
 
+/** The one way the app says it is waiting for something. */
+export function Loading({ label }: { label: string }) {
+  return (
+    <p className="loading" role="status">
+      <i className="glyph g-run" aria-hidden="true" />
+      {label}
+    </p>
+  );
+}
+
 export function ColumnHeader({ title, children }: { title: string; children?: ReactNode }) {
   return (
     <div className="colhead">

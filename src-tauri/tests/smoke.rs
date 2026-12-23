@@ -95,7 +95,7 @@ fn runs_the_sample_notebook() {
         (CellKind::Sql, "SELECT count(*) FROM range(2000000000) t1(i), range(1000) t2(j)"),
         (CellKind::Python, "import time\nfor _ in range(600):\n    time.sleep(0.1)\n"),
     ] {
-        let view = commands::add_cell(&state, kind, None);
+        let view = commands::add_cell(&state, kind, None, None);
         let id = view.cells.last().unwrap().cell.id.clone();
         tauri::async_runtime::block_on(commands::set_source(&state, &id, source)).unwrap();
         commands::start_run(&state, vec![id.clone()]);
@@ -122,6 +122,69 @@ fn runs_the_sample_notebook() {
     }
     // The kernel survived the interrupt.
     assert!(tauri::async_runtime::block_on(sidecar.analyze("x = 1")).is_ok());
+
+    // Editing the notebook: a duplicate, then undo and redo of a delete.
+    let view = commands::add_cell(&state, CellKind::Sql, Some("c2"), None);
+    let id = view.cells[2].cell.id.clone();
+    let view = commands::duplicate_cells(&state, &[id.clone()]).unwrap();
+    let copy = view.cells[3].cell.id.clone();
+    assert_eq!(view.cells[3].cell.name, "q21", "a copy of a SQL cell gets a name of its own");
+    commands::delete_cells(&state, &[copy.clone()]).unwrap();
+    assert_eq!(state.ws.lock().unwrap().notebook().index_of(&copy), None);
+
+    let view = tauri::async_runtime::block_on(commands::step_history(&state, false)).unwrap();
+    assert_eq!(view.cells[3].cell.id, copy, "undo puts the deleted cell back where it was");
+    assert_eq!(view.cells[3].state, CellState::Never);
+    assert_eq!(view.undo.as_ref().map(|u| u.label.as_str()), Some("duplicate cell"));
+    assert_eq!(view.redo.as_ref().map(|r| r.label.as_str()), Some("delete cell"));
+
+    let view = tauri::async_runtime::block_on(commands::step_history(&state, true)).unwrap();
+    assert_eq!(view.cells.len(), 9, "redo deletes it again");
+    assert!(view.redo.is_none());
+
+    // Several cells move as one block, and come back in one step.
+    let ids = vec!["c5".to_string(), "c6".to_string()];
+    let view = commands::move_cells(&state, &ids, false).unwrap();
+    let order: Vec<&str> = view.cells.iter().map(|c| c.cell.id.as_str()).collect();
+    assert_eq!(order[3..7], ["c3", "c5", "c6", "c4"], "the two cells moved above the one that was before them");
+    assert_eq!(view.undo.as_ref().map(|u| u.label.as_str()), Some("move 2 cells"));
+    let view = tauri::async_runtime::block_on(commands::step_history(&state, false)).unwrap();
+    let order: Vec<&str> = view.cells.iter().map(|c| c.cell.id.as_str()).collect();
+    assert_eq!(order[3..6], ["c3", "c4", "c5"], "one undo puts both back");
+
+    // A move that cannot happen changes nothing, and is not a step in the history.
+    let label = view.undo.as_ref().map(|u| u.label.clone());
+    let blocked = commands::move_cells(&state, &["c1".to_string()], false).unwrap();
+    assert_eq!(blocked.cells[0].cell.id, "c1");
+    assert_eq!(blocked.undo.as_ref().map(|u| u.label.clone()), label);
+
+    // A notebook with no file is saved by giving it a name.
+    commands::close_notebook(&state, 0).unwrap();
+    assert!(state.ws.lock().unwrap().notebook().path.is_none());
+    let view = commands::save_as(&state, "fresh").unwrap();
+    assert_eq!(view.name, "fresh");
+    assert!(!view.dirty);
+    assert!(dir.join("fresh.analyzer").is_file());
+    assert!(commands::save_as(&state, "fresh").is_err(), "an existing file is not overwritten");
+
+    // A file database is attached under its name, remembered with the project, and let go again.
+    let file = dir.join("extra.duckdb");
+    let project = commands::add_connection(&state, "duckdb", "extra", Some(&file.to_string_lossy()), None).unwrap();
+    assert_eq!(project.connections.len(), 1);
+    assert!(state.engine.attached().unwrap().contains(&"extra".to_string()));
+    assert!(commands::add_connection(&state, "duckdb", "extra", Some(&file.to_string_lossy()), None).is_err(), "a name is connected once");
+    assert!(dir.join("connections.json").is_file());
+    let project = commands::remove_connection(&state, "extra").unwrap();
+    assert!(project.connections.is_empty());
+    assert!(state.engine.attached().unwrap().is_empty());
+    assert!(!dir.join("connections.json").exists(), "a project without connections has no file");
+
+    // Opening another folder starts from an empty catalog.
+    let other = std::env::temp_dir().join(format!("analyzer-smoke-{}-other", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&other).unwrap();
+    commands::open_project(&state, &other).unwrap();
+    assert!(engine.catalog().unwrap().is_empty(), "the previous folder's tables are gone");
+    let _ = std::fs::remove_dir_all(&other);
 
     sidecar.shutdown();
     let _ = std::fs::remove_dir_all(&dir);

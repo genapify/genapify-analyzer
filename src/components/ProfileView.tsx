@@ -4,33 +4,47 @@ import { dec, formatInt, typeLabel } from '../lib/format';
 import { api } from '../lib/ipc';
 import type { ColumnProfile } from '../lib/types';
 import { useApp } from '../store/app';
+import { Loading } from './ui';
 
 /** One row per column: type, distinct count, null share, range, and a distribution. */
 export function ProfileView({ name }: { name: string }) {
   const dataVersion = useApp((s) => s.dataVersion);
-  const [profile, setProfile] = useState<ColumnProfile[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [profile, setProfile] = useState<{ name: string; rows: ColumnProfile[] } | null>(null);
+  const [failure, setFailure] = useState<{ name: string; text: string } | null>(null);
 
+  // The profile is replaced in place after a run, so the page does not blink while it is worked out again.
   useEffect(() => {
     let live = true;
-    setProfile(null);
-    setError(null);
     api
       .tableProfile(name)
-      .then((p) => live && setProfile(p))
-      .catch((err) => live && setError(String(err)));
+      .then((rows) => {
+        if (!live) return;
+        setProfile({ name, rows });
+        setFailure(null);
+      })
+      .catch((err) => live && setFailure({ name, text: String(err) }));
     return () => {
       live = false;
     };
   }, [name, dataVersion]);
 
-  if (error) return <p className="hint pad">{error}</p>;
-  if (!profile) return <p className="hint pad">Profiling…</p>;
+  const failed = failure?.name === name ? failure.text : null;
+  if (failed) return <p className="hint pad error-text">{failed}</p>;
+  const rows = profile?.name === name ? profile.rows : null;
+  if (!rows) return <Loading label="Profiling columns" />;
+
+  // The commonest values of a text column lead to the rows that have them.
+  const filterBy = (column: string, value: string) => {
+    const s = useApp.getState();
+    s.setFilters(name, [...(s.tables[name]?.filters ?? []), { column, op: 'eq', value }]);
+    s.setView('table');
+  };
 
   return (
     <div className="prof">
-      {profile.map((p) => {
+      {rows.map((p) => {
         const max = Math.max(1, ...p.bins);
+        const topMax = Math.max(1, ...p.top.map(([, n]) => n));
         return (
           <div className="prow" key={p.name}>
             <div className="pline">
@@ -41,23 +55,35 @@ export function ProfileView({ name }: { name: string }) {
                 {formatInt(p.distinct)} distinct, {p.nulls}% nulls
               </span>
             </div>
-            <div className="pline">
-              {p.bins.length > 0 ? (
+            {p.bins.length > 0 ? (
+              <div className="pline">
                 <div className="spark" aria-hidden="true">
                   {p.bins.map((b, i) => (
                     <i key={i} style={{ height: `${Math.max(4, Math.round((b / max) * 100))}%` }} />
                   ))}
                 </div>
-              ) : p.top.length > 0 ? (
-                <span className="pstat top">
-                  {p.top
-                    .slice(0, 4)
-                    .map(([value, n]) => `${value} (${formatInt(n)})`)
-                    .join(', ')}
-                </span>
-              ) : null}
-              <span className="prange num">{range(p)}</span>
-            </div>
+                <span className="prange num">{range(p)}</span>
+              </div>
+            ) : p.top.length > 0 ? (
+              <ul className="topvals">
+                {p.top.slice(0, 5).map(([value, n]) => (
+                  <li key={value}>
+                    <button type="button" className="topval" title={`Show the rows where ${p.name} is ${value}`} onClick={() => filterBy(p.name, value)}>
+                      <span className="topval-name">{value}</span>
+                      <span className="topval-bar" aria-hidden="true">
+                        <i style={{ width: `${Math.max(2, (n / topMax) * 100)}%` }} />
+                      </span>
+                      <span className="topval-count num">{formatInt(n)}</span>
+                    </button>
+                  </li>
+                ))}
+                <li className="prange num">{range(p)}</li>
+              </ul>
+            ) : (
+              <div className="pline">
+                <span className="prange num">{range(p)}</span>
+              </div>
+            )}
           </div>
         );
       })}

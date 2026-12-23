@@ -25,7 +25,10 @@ export function MarkdownView({ cell }: { cell: Cell }) {
         onChange={(e) => change(e.target.value)}
         onBlur={done}
         onKeyDown={(e) => {
-          if (e.key === 'Escape') done();
+          if (e.key === 'Escape' || (e.key === 'Enter' && (e.metaKey || e.ctrlKey))) {
+            e.preventDefault();
+            done();
+          }
         }}
       />
     );

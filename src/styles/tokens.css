@@ -4,7 +4,6 @@
  *           tints for SQL and Python; an 8-slot chart palette, green first, validated for colour-blind separation.
  *   Type    IBM Plex Sans for the interface, IBM Plex Mono for code and identifiers, Source Serif 4 for prose.
  *   Layout  the notebook is the page; the other columns are the desk.
- * Density is a second axis: the same tokens grow by one step in "comfortable".
  */
 :root {
   --page: #fcfbf8;
@@ -56,19 +55,6 @@
   --gap: 8px;
   --ctl: 26px;
   --radius: 6px;
-}
-
-:root[data-density='comfortable'] {
-  --fs-xs: 12px;
-  --fs-sm: 13px;
-  --fs-md: 14px;
-  --fs-lg: 17px;
-  --code: 13px;
-  --row: 32px;
-  --head: 36px;
-  --pad: 12px;
-  --gap: 12px;
-  --ctl: 30px;
 }
 
 @media (prefers-color-scheme: dark) {

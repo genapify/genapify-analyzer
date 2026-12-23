@@ -9,7 +9,9 @@ import type {
   CatalogItem,
   CellKind,
   ChartSpec,
+  ColumnInfo,
   ColumnProfile,
+  ConnectionInput,
   NotebookView,
   Project,
   TableInfo,
@@ -29,17 +31,28 @@ export const api = {
   openNotebook: (path: string) => call<NotebookView>('notebook_open', { path }),
   createNotebook: (name: string) => call<NotebookView>('notebook_create', { name }),
   saveNotebook: () => call<NotebookView>('notebook_save'),
+  saveNotebookAs: (name: string) => call<NotebookView>('notebook_save_as', { name }),
+  saveAll: () => call<NotebookView>('notebook_save_all'),
   activateNotebook: (index: number) => call<NotebookView>('notebook_activate', { index }),
   closeNotebook: (index: number) => call<NotebookView>('notebook_close', { index }),
 
-  addCell: (kind: CellKind, after?: string) => call<NotebookView>('cell_add', { kind, after: after ?? null }),
+  addCell: (kind: CellKind, place?: { after?: string; before?: string }) =>
+    call<NotebookView>('cell_add', { kind, after: place?.after ?? null, before: place?.before ?? null }),
   deleteCell: (id: string) => call<NotebookView>('cell_delete', { id }),
   moveCell: (id: string, index: number) => call<NotebookView>('cell_move', { id, index }),
+  duplicateCell: (id: string) => call<NotebookView>('cell_duplicate', { id }),
+  deleteCells: (ids: string[]) => call<NotebookView>('cells_delete', { ids }),
+  moveCells: (ids: string[], down: boolean) => call<NotebookView>('cells_move', { ids, down }),
+  duplicateCells: (ids: string[]) => call<NotebookView>('cells_duplicate', { ids }),
   setSource: (id: string, source: string) => call<NotebookView>('cell_set_source', { id, source }),
   setName: (id: string, name: string) => call<NotebookView>('cell_set_name', { id, name }),
   setChart: (id: string, chart: ChartSpec) => call<NotebookView>('cell_set_chart', { id, chart }),
 
+  undo: () => call<NotebookView>('notebook_undo'),
+  redo: () => call<NotebookView>('notebook_redo'),
+
   runCell: (id: string) => call<void>('cell_run', { id }),
+  runCells: (ids: string[]) => call<void>('cells_run', { ids }),
   runStale: () => call<void>('run_stale'),
   runAll: () => call<void>('run_all'),
   stop: () => call<void>('run_stop'),
@@ -47,14 +60,20 @@ export const api = {
 
   catalog: () => call<CatalogItem[]>('catalog'),
   tableInfo: (name: string) => call<TableInfo>('table_info', { name }),
+  tableColumns: (name: string) => call<ColumnInfo[]>('table_columns', { name }),
+  addConnection: (input: ConnectionInput) => call<Project>('connection_add', { ...input }),
+  removeConnection: (name: string) => call<Project>('connection_remove', { name }),
   tableCount: (query: TableQuery) => call<number>('table_count', { query }),
   tableProfile: (name: string) => call<ColumnProfile[]>('table_profile', { name }),
   fetchTable: (query: TableQuery) => arrow('table_fetch', { query }),
   chartData: (spec: ChartSpec) => arrow('chart_data', { spec }),
+  writeTextFile: (path: string, contents: string) => call<void>('write_text_file', { path, contents }),
 
   /** Dev only: prints a line in the app's terminal. */
   report: (message: string) => call<void>('dev_report', { message }),
 
   onNotebook: (cb: (view: NotebookView) => void): Promise<UnlistenFn> =>
     listen<NotebookView>('notebook://updated', (event) => cb(event.payload)),
+  /** The window was asked to close while notebooks have unsaved changes. */
+  onQuit: (cb: () => void): Promise<UnlistenFn> => listen('app://quit-requested', () => cb()),
 };

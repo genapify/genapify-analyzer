@@ -53,6 +53,13 @@ export interface NotebookTab {
   dirty: boolean;
 }
 
+/** What an undo or redo step would do. */
+export interface HistoryLabel {
+  label: string;
+  /** True when the step is a text edit, which an open editor can undo itself. */
+  text: boolean;
+}
+
 export interface NotebookView {
   path: string | null;
   name: string;
@@ -64,12 +71,30 @@ export interface NotebookView {
   running: boolean;
   tabs: NotebookTab[];
   active: number;
+  undo: HistoryLabel | null;
+  redo: HistoryLabel | null;
 }
 
 export interface ProjectFile {
   name: string;
   path: string;
   size: number;
+  /** The name the engine knows this file by, when it can read the format. */
+  view: string | null;
+}
+
+/** A database attached to the project. `path` is empty for a `postgres` connection, which is not kept. */
+export interface Connection {
+  name: string;
+  kind: string;
+  path: string;
+}
+
+export interface ConnectionInput {
+  kind: string;
+  name: string;
+  path?: string;
+  dsn?: string;
 }
 
 export interface Project {
@@ -77,6 +102,7 @@ export interface Project {
   name: string;
   notebooks: string[];
   files: ProjectFile[];
+  connections: Connection[];
 }
 
 export interface PythonInfo {
@@ -97,6 +123,8 @@ export interface CatalogItem {
   name: string;
   kind: string;
   rows: number | null;
+  /** The attached database a table belongs to, unless it is one of the app's own. */
+  database: string | null;
 }
 
 export interface TableInfo {

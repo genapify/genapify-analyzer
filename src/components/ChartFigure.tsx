@@ -3,8 +3,9 @@ import type { Table } from 'apache-arrow';
 
 import { cellNumber, cellValue, isNumericType, isTemporalType, token } from '../lib/format';
 import { api } from '../lib/ipc';
+import { assignSeries, OTHER, SERIES_SLOTS, slotsOf } from '../lib/series';
 import type { ChartSpec } from '../lib/types';
-import { useApp } from '../store/app';
+import { useDark } from '../lib/useDark';
 
 const SERIES = ['--s1', '--s2', '--s3', '--s4', '--s5', '--s6', '--s7', '--s8'];
 
@@ -12,11 +13,11 @@ const SERIES = ['--s1', '--s2', '--s3', '--s4', '--s5', '--s6', '--s7', '--s8'];
  * Draws a chart cell's spec. The engine runs the query and returns x, colour and y;
  * this turns those rows into a Vega-Lite spec and renders it.
  */
-export function ChartFigure({ spec, height = 220 }: { spec: ChartSpec; height?: number }) {
+export function ChartFigure({ spec, version, height = 220 }: { spec: ChartSpec; version: number; height?: number }) {
   const ref = useRef<HTMLDivElement>(null);
-  const prefs = useApp((s) => s.prefs);
+  const dark = useDark();
   const [error, setError] = useState<string | null>(null);
-  const key = `${JSON.stringify(spec)}|${prefs.theme}|${prefs.density}`;
+  const key = `${JSON.stringify(spec)}|${dark}|${version}`;
 
   useEffect(() => {
     let live = true;
@@ -32,11 +33,11 @@ export function ChartFigure({ spec, height = 220 }: { spec: ChartSpec; height?: 
       live = false;
       view?.finalize();
     };
-    // The spec is rebuilt whenever its content, the theme or the density changes.
+    // The spec is rebuilt whenever its content, the theme or the data behind it changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
 
-  if (error) return <p className="hint">{error}</p>;
+  if (error) return <p className="hint error-text">{error}</p>;
   return <div className="fig" ref={ref} style={{ minHeight: height }} />;
 }
 
@@ -63,6 +64,18 @@ function buildSpec(spec: ChartSpec, table: Table, height: number) {
     values.push(row);
   }
 
+  // Each series keeps its colour between runs; the ones past the palette become "Other".
+  const categoryOf = (value: unknown) => (value === null || value === undefined ? '(missing)' : String(value));
+  let scale: { domain: string[]; range: string[] } | undefined;
+  if (hasColor) {
+    const categories = values.map((row) => categoryOf(row.color));
+    const { domain, slots } = slotsOf(assignSeries(`${spec.source}|${spec.color}`, categories), categories);
+    values.forEach((row) => {
+      if (!domain.includes(categoryOf(row.color))) row.color = OTHER;
+    });
+    scale = { domain, range: slots.map((slot) => (slot < SERIES_SLOTS ? token(SERIES[slot]) : token('--ink-3'))) };
+  }
+
   const xType = isTemporalType(xField.type) ? 'temporal' : isNumericType(xField.type) ? 'quantitative' : 'nominal';
   const ink = token('--ink-2');
   const mark =
@@ -80,7 +93,15 @@ function buildSpec(spec: ChartSpec, table: Table, height: number) {
       field: 'x',
       type: xType,
       title: spec.x,
-      axis: { labelAngle: 0, labelColor: ink, titleColor: ink, gridColor: token('--grid'), domainColor: token('--axis'), tickColor: token('--axis') },
+      axis: {
+        // Categories are left to rotate their labels when they would collide; scales read flat.
+        labelAngle: xType === 'nominal' ? undefined : 0,
+        labelColor: ink,
+        titleColor: ink,
+        gridColor: token('--grid'),
+        domainColor: token('--axis'),
+        tickColor: token('--axis'),
+      },
     },
     y: {
       field: 'y',
@@ -89,11 +110,12 @@ function buildSpec(spec: ChartSpec, table: Table, height: number) {
       axis: { labelColor: ink, titleColor: ink, gridColor: token('--grid'), domain: false, tickSize: 0, format: '~s' },
     },
   };
-  if (hasColor) encoding.color = { field: 'color', type: 'nominal', title: spec.color, scale: { range: SERIES.map(token) } };
+  if (scale) encoding.color = { field: 'color', type: 'nominal', title: spec.color, scale };
   else encoding.color = { value: token('--s1') };
 
   return {
     $schema: 'https://vega.github.io/schema/vega-lite/v6.json',
+    title: spec.title?.trim() || undefined,
     data: { values },
     mark,
     encoding,
@@ -105,6 +127,7 @@ function buildSpec(spec: ChartSpec, table: Table, height: number) {
       background: 'transparent',
       view: { stroke: 'transparent' },
       legend: { labelColor: ink, titleColor: ink },
+      title: { color: token('--ink'), fontWeight: 500, fontSize: 13, anchor: 'start', offset: 8 },
     },
   };
 }

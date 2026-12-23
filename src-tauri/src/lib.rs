@@ -3,6 +3,7 @@
 pub mod commands;
 pub mod data;
 pub mod engine;
+pub mod history;
 pub mod notebook;
 pub mod project;
 pub mod runner;
@@ -78,15 +79,24 @@ pub fn run() {
             commands::notebook_open,
             commands::notebook_create,
             commands::notebook_save,
+            commands::notebook_save_as,
+            commands::notebook_save_all,
             commands::notebook_activate,
             commands::notebook_close,
             commands::cell_add,
             commands::cell_delete,
+            commands::cells_delete,
             commands::cell_move,
+            commands::cells_move,
+            commands::cell_duplicate,
+            commands::cells_duplicate,
             commands::cell_set_source,
             commands::cell_set_name,
             commands::cell_set_chart,
+            commands::notebook_undo,
+            commands::notebook_redo,
             commands::cell_run,
+            commands::cells_run,
             commands::run_stale,
             commands::run_all,
             commands::run_stop,
@@ -97,8 +107,23 @@ pub fn run() {
             commands::table_info,
             commands::table_profile,
             commands::catalog,
+            commands::table_columns,
+            commands::connection_add,
+            commands::connection_remove,
+            commands::write_text_file,
             commands::dev_report,
         ])
+        .on_window_event(|window, event| {
+            // Unsaved work stops the window from closing; the frontend asks what to do with it.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let Some(state) = window.try_state::<Arc<AppState>>() else { return };
+                let dirty = state.ws.lock().unwrap().notebooks.iter().any(|n| n.dirty);
+                if dirty {
+                    api.prevent_close();
+                    let _ = window.emit("app://quit-requested", ());
+                }
+            }
+        })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

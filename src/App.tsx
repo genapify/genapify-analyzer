@@ -1,17 +1,42 @@
 import { useEffect, useState } from 'react';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Group, Panel, Separator, useGroupRef, usePanelRef, type Layout } from 'react-resizable-panels';
 import { Database, Layers, List, MessageSquare, Table2, FileText } from 'lucide-react';
 
 import { AssistantPane } from './components/AssistantPane';
+import { CommandPalette } from './components/CommandPalette';
+import { DialogHost } from './components/Dialog';
 import { ExplorerPane } from './components/ExplorerPane';
 import { NotebookPane } from './components/NotebookPane';
 import { SourcesPane } from './components/SourcesPane';
 import { StatusBar } from './components/StatusBar';
+import { Toasts } from './components/Toasts';
 import { TopBar } from './components/TopBar';
-import { useApp } from './store/app';
+import { quit } from './lib/actions';
+import { whenPresent } from './lib/cells';
+import { useHotkeys } from './lib/hotkeys';
+import { api } from './lib/ipc';
+import { useApp, type PaneId } from './store/app';
 
 const RAIL = 36;
 const LAYOUT_KEY = 'analyzer-layout-v1';
+
+/** What each column puts its focus on when it is brought forward, best candidate first. */
+const PANE_TARGETS: Record<PaneId, string[]> = {
+  sources: ['#panel-sources .src-search input', '#panel-sources button'],
+  notebook: ['#panel-notebook .cell.active .cm-content', '#panel-notebook .cell .cm-content', '#panel-notebook .cell', '#panel-notebook .nbtab.on'],
+  explorer: ['#panel-explorer .grid-wrap canvas', '#panel-explorer .seg button.on:not(:disabled)', '#panel-explorer button'],
+  assistant: ['#panel-assistant textarea'],
+};
+
+type Icon = typeof FileText;
+const SECTIONS: [string, string, Icon][] = [
+  ['notebooks', 'Notebooks', FileText],
+  ['files', 'Data files', Table2],
+  ['connections', 'Connections', Database],
+  ['catalog', 'Catalog', Layers],
+  ['outline', 'Outline', List],
+];
 
 interface SavedLayout {
   layout: Layout;
@@ -31,11 +56,26 @@ function loadLayout(): SavedLayout | null {
 export default function App() {
   const ready = useApp((s) => s.ready);
   const init = useApp((s) => s.init);
+  const panelCommand = useApp((s) => s.panelCommand);
+  const focusRequest = useApp((s) => s.focusRequest);
   const groupRef = useGroupRef();
   const sourcesRef = usePanelRef();
   const assistantRef = usePanelRef();
   const [leftRail, setLeftRail] = useState(false);
   const [rightRail, setRightRail] = useState(false);
+  const [section, setSection] = useState<string | null>(null);
+  const nbName = useApp((s) => s.nb?.name);
+  const dirty = useApp((s) => s.nb?.dirty);
+  const projectName = useApp((s) => s.project?.name);
+
+  useHotkeys();
+
+  // The window's title says what is open, and whether it is saved.
+  useEffect(() => {
+    if (!ready) return;
+    const title = [dirty ? `● ${nbName}` : nbName, projectName, 'Analyzer'].filter(Boolean).join(' — ');
+    void getCurrentWindow().setTitle(title).catch(() => undefined);
+  }, [ready, nbName, dirty, projectName]);
 
   useEffect(() => {
     void init();
@@ -50,6 +90,25 @@ export default function App() {
     sourcesRef.current?.resize(saved.sources);
     assistantRef.current?.resize(saved.assistant);
   }, [ready, groupRef, sourcesRef, assistantRef]);
+
+  // The window was asked to close with unsaved work in it.
+  useEffect(() => {
+    if (!ready) return;
+    const unlisten = api.onQuit(() => void quit());
+    return () => void unlisten.then((off) => off());
+  }, [ready]);
+
+  useEffect(() => {
+    if (!panelCommand) return;
+    const panel = panelCommand.side === 'left' ? sourcesRef : assistantRef;
+    if (panelCommand.action === 'expand' || panel.current?.isCollapsed()) panel.current?.expand();
+    else panel.current?.collapse();
+  }, [panelCommand, sourcesRef, assistantRef]);
+
+  useEffect(() => {
+    if (!focusRequest) return;
+    whenPresent(PANE_TARGETS[focusRequest.pane], (el) => el.focus());
+  }, [focusRequest]);
 
   const saveLayout = (layout: Layout) => {
     const sources = sourcesRef.current?.getSize().inPixels;
@@ -80,9 +139,16 @@ export default function App() {
           onResize={(size) => setLeftRail(size.inPixels <= RAIL + 1)}
         >
           {leftRail ? (
-            <Rail side="left" onExpand={() => sourcesRef.current?.expand()} items={[['Notebooks', FileText], ['Data files', Table2], ['Connections', Database], ['Catalog', Layers], ['Outline', List]]} />
+            <Rail
+              side="left"
+              items={SECTIONS}
+              onExpand={(id) => {
+                sourcesRef.current?.expand();
+                setSection(id);
+              }}
+            />
           ) : (
-            <SourcesPane onCollapse={() => sourcesRef.current?.collapse()} />
+            <SourcesPane onCollapse={() => sourcesRef.current?.collapse()} focusSection={section} onFocused={() => setSection(null)} />
           )}
         </Panel>
         <Separator className="sep" />
@@ -106,22 +172,25 @@ export default function App() {
           onResize={(size) => setRightRail(size.inPixels <= RAIL + 1)}
         >
           {rightRail ? (
-            <Rail side="right" onExpand={() => assistantRef.current?.expand()} items={[['Assistant', MessageSquare]]} />
+            <Rail side="right" items={[['assistant', 'Assistant', MessageSquare]]} onExpand={() => assistantRef.current?.expand()} />
           ) : (
             <AssistantPane onCollapse={() => assistantRef.current?.collapse()} />
           )}
         </Panel>
       </Group>
       <StatusBar />
+      <Toasts />
+      <DialogHost />
+      <CommandPalette />
     </div>
   );
 }
 
-function Rail({ side, items, onExpand }: { side: 'left' | 'right'; items: [string, typeof FileText][]; onExpand: () => void }) {
+function Rail({ side, items, onExpand }: { side: 'left' | 'right'; items: [string, string, Icon][]; onExpand: (id: string) => void }) {
   return (
     <div className={`rail ${side}`}>
-      {items.map(([label, Icon]) => (
-        <button key={label} type="button" onClick={onExpand} aria-label={`Show ${label}`} title={label}>
+      {items.map(([id, label, Icon]) => (
+        <button key={id} type="button" onClick={() => onExpand(id)} aria-label={`Show ${label}`} title={label}>
           <Icon size={16} strokeWidth={1.5} />
         </button>
       ))}
