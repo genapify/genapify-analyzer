@@ -6,6 +6,7 @@ import { api } from '../lib/ipc';
 import { assignSeries, OTHER, SERIES_SLOTS, slotsOf } from '../lib/series';
 import type { ChartSpec } from '../lib/types';
 import { useDark } from '../lib/useDark';
+import { useApp } from '../store/app';
 
 const SERIES = ['--s1', '--s2', '--s3', '--s4', '--s5', '--s6', '--s7', '--s8'];
 
@@ -13,9 +14,11 @@ const SERIES = ['--s1', '--s2', '--s3', '--s4', '--s5', '--s6', '--s7', '--s8'];
  * Draws a chart cell's spec. The engine runs the query and returns x, colour and y;
  * this turns those rows into a Vega-Lite spec and renders it.
  */
-export function ChartFigure({ spec, version, height = 220 }: { spec: ChartSpec; version: number; height?: number }) {
+export function ChartFigure({ spec, height = 220 }: { spec: ChartSpec; height?: number }) {
   const ref = useRef<HTMLDivElement>(null);
   const dark = useDark();
+  // The chart is redrawn when its data may have changed, not only when its spec does.
+  const version = useApp((s) => s.dataVersion);
   const [error, setError] = useState<string | null>(null);
   const key = `${JSON.stringify(spec)}|${dark}|${version}`;
 
@@ -27,6 +30,8 @@ export function ChartFigure({ spec, version, height = 220 }: { spec: ChartSpec; 
       const table = await api.chartData(spec);
       const { default: vegaEmbed } = await import('vega-embed');
       if (!live || !ref.current) return;
+      // Bars that run sideways need a row each, however many categories there are.
+      ref.current.style.minHeight = `${spec.horizontal ? Math.max(height, categoryCount(table) * 26) : height}px`;
       view = await vegaEmbed(ref.current, buildSpec(spec, table, height) as never, { actions: false, renderer: 'canvas' });
     })().catch((err) => live && setError(String(err)));
     return () => {
@@ -46,6 +51,28 @@ function plain(value: unknown): unknown {
   if (typeof value === 'bigint') return Number(value);
   if (value !== null && typeof value === 'object' && !(value instanceof Date)) return cellNumber(value) ?? String(value);
   return value;
+}
+
+/** How many distinct values the x column has. */
+function categoryCount(table: Table): number {
+  const xs = table.getChild('x');
+  return new Set(Array.from({ length: table.numRows }, (_, i) => String(xs?.get(i)))).size;
+}
+
+/** The rows in the order the chart draws them: as the engine returned them, by value, or by label. */
+function orderValues(values: Record<string, unknown>[], order: ChartSpec['sort']): Record<string, unknown>[] {
+  if (order === 'none') return values;
+  const totals = new Map<string, number>();
+  for (const row of values) {
+    const key = String(row.x);
+    totals.set(key, (totals.get(key) ?? 0) + (typeof row.y === 'number' ? row.y : 0));
+  }
+  const rank = new Map(
+    [...totals.keys()]
+      .sort((a, b) => (order === 'label' ? a.localeCompare(b) : order === 'value_asc' ? totals.get(a)! - totals.get(b)! : totals.get(b)! - totals.get(a)!))
+      .map((key, i) => [key, i]),
+  );
+  return [...values].sort((a, b) => rank.get(String(a.x))! - rank.get(String(b.x))!);
 }
 
 function buildSpec(spec: ChartSpec, table: Table, height: number) {
@@ -77,6 +104,7 @@ function buildSpec(spec: ChartSpec, table: Table, height: number) {
   }
 
   const xType = isTemporalType(xField.type) ? 'temporal' : isNumericType(xField.type) ? 'quantitative' : 'nominal';
+  const ordered = orderValues(values, spec.sort);
   const ink = token('--ink-2');
   const mark =
     spec.mark === 'bar'
@@ -88,35 +116,40 @@ function buildSpec(spec: ChartSpec, table: Table, height: number) {
           : { type: 'point', tooltip: true, filled: true, size: 64 };
 
   const yTitle = spec.aggregate === 'count' ? 'count' : spec.aggregate === 'none' ? (spec.y ?? 'y') : `${spec.aggregate} of ${spec.y ?? 'y'}`;
-  const encoding: Record<string, unknown> = {
-    x: {
-      field: 'x',
-      type: xType,
-      title: spec.x,
-      axis: {
-        // Categories are left to rotate their labels when they would collide; scales read flat.
-        labelAngle: xType === 'nominal' ? undefined : 0,
-        labelColor: ink,
-        titleColor: ink,
-        gridColor: token('--grid'),
-        domainColor: token('--axis'),
-        tickColor: token('--axis'),
-      },
-    },
-    y: {
-      field: 'y',
-      type: 'quantitative',
-      title: yTitle,
-      axis: { labelColor: ink, titleColor: ink, gridColor: token('--grid'), domain: false, tickSize: 0, format: '~s' },
+  const category = {
+    field: 'x',
+    type: xType,
+    title: spec.x,
+    // Categories keep the order of the data. Sideways, their labels always read flat.
+    sort: xType === 'nominal' ? null : undefined,
+    axis: {
+      // Upright, categories are left to rotate their labels when they would collide; scales read flat.
+      labelAngle: xType === 'nominal' && !spec.horizontal ? undefined : 0,
+      labelColor: ink,
+      titleColor: ink,
+      gridColor: token('--grid'),
+      domainColor: token('--axis'),
+      tickColor: token('--axis'),
     },
   };
+  const value = {
+    field: 'y',
+    type: 'quantitative',
+    title: yTitle,
+    axis: { labelColor: ink, titleColor: ink, gridColor: token('--grid'), domain: false, tickSize: 0, format: '~s' },
+  };
+  // Bars and areas stack their series; unstacked, the bars of a category sit side by side.
+  const stack = spec.mark === 'bar' || spec.mark === 'area' ? (spec.stacked ? 'zero' : null) : undefined;
+  const encoding: Record<string, unknown> = spec.horizontal
+    ? { x: { ...value, stack }, y: category }
+    : { x: category, y: { ...value, stack } };
   if (scale) encoding.color = { field: 'color', type: 'nominal', title: spec.color, scale };
   else encoding.color = { value: token('--s1') };
 
   return {
     $schema: 'https://vega.github.io/schema/vega-lite/v6.json',
     title: spec.title?.trim() || undefined,
-    data: { values },
+    data: { values: ordered },
     mark,
     encoding,
     width: 'container',

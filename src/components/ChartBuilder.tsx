@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 
 import * as actions from '../lib/actions';
 import { api } from '../lib/ipc';
-import type { Aggregate, ChartMark, ChartSpec, TableInfo, TimeUnit } from '../lib/types';
+import type { Aggregate, ChartMark, ChartOrder, ChartSpec, TableInfo, TimeUnit } from '../lib/types';
 import { useApp } from '../store/app';
 import { ChartFigure } from './ChartFigure';
 import { Loading } from './ui';
@@ -30,6 +30,13 @@ const UNITS: [TimeUnit, string][] = [
   ['year', 'Year'],
 ];
 
+const ORDERS: [ChartOrder, string][] = [
+  ['none', 'As the data comes'],
+  ['value_desc', 'Largest value first'],
+  ['value_asc', 'Smallest value first'],
+  ['label', 'By label'],
+];
+
 const isNumeric = (type: string) => /int|float|double|decimal/i.test(type);
 const isTemporal = (type: string) => /date|time/i.test(type);
 
@@ -46,6 +53,9 @@ function defaults(name: string, info: TableInfo): ChartSpec {
     aggregate: numeric && (temporal || info.rows > 60) ? 'sum' : 'none',
     time_unit: temporal ? 'month' : null,
     title: null,
+    sort: 'none',
+    horizontal: false,
+    stacked: true,
   };
 }
 
@@ -178,12 +188,39 @@ export function ChartBuilder({ name }: { name: string }) {
             </select>
           </Field>
         )}
+        {(draft.mark === 'bar' || draft.mark === 'point') && (
+          <Field label="Order">
+            <select value={draft.sort} onChange={(e) => set({ sort: e.target.value as ChartOrder })}>
+              {ORDERS.map(([id, label]) => (
+                <option key={id} value={id} disabled={id === 'label' && xType !== '' && !/char|text|string|bool/i.test(xType)}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </Field>
+        )}
+        {draft.mark === 'bar' && (
+          <Field label="Direction">
+            <select value={draft.horizontal ? 'horizontal' : 'vertical'} onChange={(e) => set({ horizontal: e.target.value === 'horizontal' })}>
+              <option value="vertical">Upright</option>
+              <option value="horizontal">Sideways</option>
+            </select>
+          </Field>
+        )}
+        {draft.mark === 'bar' && draft.color && (
+          <Field label="Bars">
+            <select value={draft.stacked ? 'stacked' : 'grouped'} onChange={(e) => set({ stacked: e.target.value === 'stacked' })}>
+              <option value="stacked">Stacked</option>
+              <option value="grouped">Side by side</option>
+            </select>
+          </Field>
+        )}
         <Field label="Title">
           <input value={draft.title ?? ''} placeholder="None" onChange={(e) => set({ title: e.target.value || null })} />
         </Field>
       </div>
 
-      {valid ? <ChartFigure spec={draft} version={dataVersion} height={240} /> : <p className="hint pad">Pick a column for X and for Y.</p>}
+      {valid ? <ChartFigure spec={draft} height={240} /> : <p className="hint pad">Pick a column for X and for Y.</p>}
 
       <div className="foot">
         {target && (

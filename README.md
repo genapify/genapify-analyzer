@@ -24,7 +24,8 @@ pnpm app
 a sample project with a notebook and a Parquet file, so there is something to run.
 
 Without the Python environment the app still works for SQL cells, and the status
-bar says that Python is not available. To use another interpreter, set
+bar says that Python is not available. Its menu there offers to create the
+environment and install the packages. To use another interpreter, set
 `ANALYZER_PYTHON`.
 
 ## Tests
@@ -52,9 +53,9 @@ The smoke test needs the Python environment and skips itself without one.
 With `VITE_ANALYZER_PROBE=1 pnpm app`, the app runs a scripted walk through
 itself on load and prints what it finds as `[ui]` lines in the terminal. It covers
 running, the Explorer, editing, chart and data refresh, the keyboard, the command
-palette, find, shortcuts, multi-select, toasts, undo, reordering, copy, Sources,
-data files, the connection form, closing with unsaved changes, stopping a run,
-and the layout. It is not part of a production build. Set
+palette, find, shortcuts, multi-select, toasts, undo, reordering, copy, the table
+menus, chart order and direction, Sources, data files, the connection form,
+closing with unsaved changes, stopping a run, and the layout. It is not part of a production build. Set
 `VITE_ANALYZER_PROBE_STEPS` to a comma-separated list of step names to run only
 those.
 

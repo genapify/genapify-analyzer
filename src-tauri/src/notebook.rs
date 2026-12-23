@@ -65,6 +65,9 @@ pub struct Cell {
     pub error: Option<String>,
     #[serde(skip)]
     pub outputs: Vec<Output>,
+    /// Goes up whenever `outputs` is replaced, so the frontend knows which outputs it has not seen.
+    #[serde(skip)]
+    pub outputs_rev: u64,
     #[serde(skip)]
     pub duration_ms: Option<u64>,
     #[serde(skip)]
@@ -87,6 +90,7 @@ impl Cell {
             problem: None,
             error: None,
             outputs: Vec::new(),
+            outputs_rev: 0,
             duration_ms: None,
             analysis: Analysis::default(),
             prev_defs: Vec::new(),
@@ -138,8 +142,17 @@ pub struct CellView {
     pub reason: Option<String>,
     pub problem: Option<String>,
     pub error: Option<String>,
-    pub outputs: Vec<Output>,
+    /// Which outputs the cell has; the outputs themselves are fetched by `cell_outputs`.
+    pub outputs_rev: u64,
     pub duration_ms: Option<u64>,
+}
+
+/// What a cell produced, as the frontend asks for it.
+#[derive(Clone, Debug, Serialize)]
+pub struct CellOutputs {
+    pub id: String,
+    pub rev: u64,
+    pub outputs: Vec<Output>,
 }
 
 impl From<&Cell> for CellView {
@@ -150,7 +163,7 @@ impl From<&Cell> for CellView {
             reason: c.reason.clone(),
             problem: c.problem.clone(),
             error: c.error.clone(),
-            outputs: c.outputs.clone(),
+            outputs_rev: c.outputs_rev,
             duration_ms: c.duration_ms,
         }
     }

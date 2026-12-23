@@ -32,7 +32,8 @@ export const SHORTCUTS: ShortcutGroup[] = [
     group: 'Cells',
     items: [
       ['Move the cell up or down', '⌥↑ ⌥↓'],
-      ['Leave the editor', 'Esc'],
+      ['Indent and unindent', 'Tab ⇧Tab'],
+      ['Leave the editor; Tab then moves focus on', 'Esc'],
       ['Move between cells, when the cell itself has focus', '↑ ↓'],
       ['Edit the cell', '↵'],
       ['Select a range of cells', '⇧+click, ⇧↑ ⇧↓'],

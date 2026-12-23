@@ -113,6 +113,15 @@ pub struct ChartSpec {
     pub time_unit: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
+    /// How the categories are ordered: `none` (as the data comes), `value_desc`, `value_asc` or `label`.
+    #[serde(default = "none")]
+    pub sort: String,
+    /// The bars run left to right instead of up.
+    #[serde(default)]
+    pub horizontal: bool,
+    /// Coloured bars stack (true) or sit side by side (false).
+    #[serde(default = "yes")]
+    pub stacked: bool,
 }
 
 fn bar() -> String {
@@ -121,6 +130,10 @@ fn bar() -> String {
 
 fn none() -> String {
     "none".to_string()
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -595,6 +608,9 @@ mod tests {
             aggregate: "sum".into(),
             time_unit: None,
             title: None,
+            sort: "none".to_string(),
+            horizontal: false,
+            stacked: true,
         };
         assert_eq!(rows(&e.chart_data(&spec).unwrap().1), 2);
     }

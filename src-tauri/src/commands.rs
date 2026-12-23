@@ -6,11 +6,11 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use serde::Serialize;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::engine::{self, CatalogItem, ChartSpec, ColumnInfo, ColumnProfile, TableInfo, TableQuery};
 use crate::history::{Change, Doc};
-use crate::notebook::{mark_stale, next_name, Cell, CellKind, CellState, Notebook, NotebookView};
+use crate::notebook::{mark_stale, next_name, Cell, CellKind, CellOutputs, CellState, Notebook, NotebookView};
 use crate::project::{self, Project};
 use crate::runner;
 use crate::session::{AppState, OpenNotebook};
@@ -28,6 +28,44 @@ pub struct AppInfo {
     pub python: PythonInfo,
     pub project: Option<Project>,
     pub notebook: NotebookView,
+    /// The projects opened before, the most recent first.
+    pub recent: Vec<String>,
+}
+
+/// A project that was opened, and the projects opened before it.
+#[derive(Serialize)]
+pub struct Opened {
+    pub project: Project,
+    pub recent: Vec<String>,
+}
+
+fn read_settings(app: &AppHandle) -> serde_json::Value {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .and_then(|dir| std::fs::read_to_string(dir.join("settings.json")).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+/// The projects opened before, the most recent first.
+fn recent_projects(app: &AppHandle) -> Vec<String> {
+    read_settings(app)["recent"]
+        .as_array()
+        .map(|items| items.iter().filter_map(|item| item.as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
+}
+
+/// Records a project as the most recent one, and returns the list with it in front.
+fn remember_project(app: &AppHandle, path: &str) -> Vec<String> {
+    let mut recent = vec![path.to_string()];
+    recent.extend(recent_projects(app).into_iter().filter(|p| p != path));
+    recent.truncate(8);
+    if let Ok(dir) = app.path().app_data_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("settings.json"), serde_json::json!({ "project": path, "recent": recent }).to_string());
+    }
+    recent
 }
 
 #[tauri::command]
@@ -38,6 +76,7 @@ pub fn app_info(app: AppHandle, state: S) -> AppInfo {
         python: state.python.lock().unwrap().clone(),
         project,
         notebook: state.view(),
+        recent: recent_projects(&app),
     }
 }
 
@@ -103,8 +142,9 @@ fn attach(state: &AppState, dir: &Path, connection: &project::Connection) -> Cmd
     state.engine.execute(&format!("ATTACH {} AS {} (TYPE {kind})", engine::quote_literal(&path.to_string_lossy()), engine::quote_ident(&connection.name)))
 }
 
+/// A notebook's name as it is shown: its path inside the project, without the extension.
 fn stem(file: &str) -> String {
-    Path::new(file).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string())
+    file.strip_suffix(".analyzer").unwrap_or(file).to_string()
 }
 
 /// The file name for a notebook name, or the reason the name will not do.
@@ -120,13 +160,10 @@ fn notebook_file(name: &str) -> Cmd<String> {
 }
 
 #[tauri::command]
-pub fn project_open(app: AppHandle, state: S, path: String) -> Cmd<Project> {
+pub fn project_open(app: AppHandle, state: S, path: String) -> Cmd<Opened> {
     let project = open_project(&state, Path::new(&path))?;
-    if let Ok(data) = app.path().app_data_dir() {
-        let _ = std::fs::create_dir_all(&data);
-        let _ = std::fs::write(data.join("settings.json"), serde_json::json!({ "project": project.path }).to_string());
-    }
-    Ok(project)
+    let recent = remember_project(&app, &project.path);
+    Ok(Opened { project, recent })
 }
 
 #[tauri::command]
@@ -307,6 +344,9 @@ pub fn add_cell(state: &AppState, kind: CellKind, after: Option<&str>, before: O
                 aggregate: "none".to_string(),
                 time_unit: None,
                 title: None,
+                sort: "none".to_string(),
+                horizontal: false,
+                stacked: true,
             });
         }
         nb.nb.cells.insert(at, cell);
@@ -751,6 +791,14 @@ pub fn cell_run(state: S, id: String) {
 }
 
 /// Runs several cells and what depends on them, as one run.
+/// What a cell produced. The snapshot only says which outputs a cell has; this is how they are fetched.
+#[tauri::command]
+pub fn cell_outputs(state: S, id: String) -> Cmd<CellOutputs> {
+    let ws = state.ws.lock().unwrap();
+    let cell = ws.notebooks.iter().flat_map(|n| n.nb.cells.iter()).find(|c| c.id == id).ok_or("no such cell")?;
+    Ok(CellOutputs { id, rev: cell.outputs_rev, outputs: cell.outputs.clone() })
+}
+
 #[tauri::command]
 pub fn cells_run(state: S, ids: Vec<String>) {
     start_run(state.inner(), ids);
@@ -896,6 +944,28 @@ pub fn remove_connection(state: &AppState, name: &str) -> Cmd<Project> {
     let mut project = project::scan(&dir)?;
     project.connections = ws.connections.clone();
     Ok(project)
+}
+
+/// Creates the Python environment and installs the kernel's packages into it.
+/// What the tools print arrives as `python://setup` events.
+#[tauri::command]
+pub async fn python_setup(app: AppHandle, state: S<'_>) -> Cmd<()> {
+    if state.python.lock().unwrap().available {
+        return Ok(());
+    }
+    if state.setting_up.swap(true, Ordering::SeqCst) {
+        return Err("Python is already being set up".to_string());
+    }
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let module_dir = sidecar::module_dir().ok_or("the app cannot find its sidecar folder".to_string())?;
+        sidecar::setup_python(&module_dir.join(".venv"), &module_dir.join("requirements.txt"), &|line: &str| {
+            let _ = app.emit("python://setup", line);
+        })
+    })
+    .await
+    .map_err(|e| e.to_string());
+    state.setting_up.store(false, Ordering::SeqCst);
+    result?
 }
 
 // ---- Files and data ----

@@ -5,11 +5,11 @@ import type { Table } from 'apache-arrow';
 import { cellValue, rawText } from './format';
 import type { Filter, TableQuery } from './types';
 
-/** A table as delimited text, with a header line. */
-export function toDelimited(table: Table, separator: ',' | '\t'): string {
+/** A table as delimited text, with a header line unless `header` is false. */
+export function toDelimited(table: Table, separator: ',' | '\t', header = true): string {
   const fields = table.schema.fields;
   const columns = fields.map((_, c) => table.getChildAt(c));
-  const lines = [fields.map((f) => quoteField(f.name, separator)).join(separator)];
+  const lines = header ? [fields.map((f) => quoteField(f.name, separator)).join(separator)] : [];
   for (let r = 0; r < table.numRows; r++) {
     lines.push(fields.map((f, c) => quoteField(rawText(cellValue(columns[c], r, f.type)), separator)).join(separator));
   }

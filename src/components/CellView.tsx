@@ -1,14 +1,14 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import { ChevronDown, ChevronRight, GripVertical, MoreHorizontal, Play, Square } from 'lucide-react';
 
 import * as actions from '../lib/actions';
 import { enterCell, focusCellAt } from '../lib/cells';
 import { api } from '../lib/ipc';
 import { KIND_LABEL, type Cell } from '../lib/types';
-import { useApp } from '../store/app';
+import { useApp, useOutputs } from '../store/app';
 import { CellOutputs } from './CellOutputs';
 import { ChartFigure } from './ChartFigure';
-import { CodeEditor } from './CodeEditor';
+import { LazyEditor } from './CodeEditor';
 import { MarkdownView } from './MarkdownView';
 import { Menu, type MenuItem } from './Menu';
 import { Glyph, stateText } from './ui';
@@ -20,19 +20,19 @@ interface Props {
   onDragStart: (id: string, event: React.PointerEvent) => void;
 }
 
-export function CellView({ cell, index, dragging, onDragStart }: Props) {
+function CellViewImpl({ cell, index, dragging, onDragStart }: Props) {
   const act = useApp((s) => s.act);
-  const nb = useApp((s) => s.nb);
-  const dataVersion = useApp((s) => s.dataVersion);
+  const count = useApp((s) => s.nb?.cells.length ?? 0);
   const active = useApp((s) => s.activeCell === cell.id);
   const selected = useApp((s) => s.selected.includes(cell.id));
   const setActiveCell = useApp((s) => s.setActiveCell);
   const editChart = useApp((s) => s.editChart);
+  const outputs = useOutputs(cell.id);
   const [renaming, setRenaming] = useState(false);
   const [showOutput, setShowOutput] = useState(true);
   const running = cell.state === 'running';
   const spec = cell.chart;
-  const last = (nb?.cells.length ?? 1) - 1;
+  const last = count - 1;
 
   const run = () => actions.runCell(cell.id);
   const runNext = () => {
@@ -43,11 +43,12 @@ export function CellView({ cell, index, dragging, onDragStart }: Props) {
   // Hovering a cell shows what it feeds and what feeds it.
   const showRelations = () => {
     const body = document.getElementById('nb-body');
-    if (!body || !nb) return;
+    const edges = useApp.getState().nb?.edges;
+    if (!body || !edges) return;
     const up = new Set<string>();
     const down = new Set<string>();
     const walk = (from: string, forward: boolean, into: Set<string>) => {
-      for (const [a, b] of nb.edges) {
+      for (const [a, b] of edges) {
         const [src, dst] = forward ? [a, b] : [b, a];
         if (src === from && !into.has(dst)) {
           into.add(dst);
@@ -85,7 +86,7 @@ export function CellView({ cell, index, dragging, onDragStart }: Props) {
     const step = e.key === 'ArrowUp' ? -1 : e.key === 'ArrowDown' ? 1 : 0;
     if (step) {
       e.preventDefault();
-      const next = nb?.cells[index + step];
+      const next = useApp.getState().nb?.cells[index + step];
       if (e.shiftKey && next) useApp.getState().selectRange(useApp.getState().anchor ?? cell.id, next.id);
       focusCellAt(index + step, 'cell', false);
     } else if (e.key === 'Enter') {
@@ -168,7 +169,7 @@ export function CellView({ cell, index, dragging, onDragStart }: Props) {
         )}
         <span className="reltag" />
         <span className="sp" />
-        {cell.outputs.length > 0 && (
+        {outputs.length > 0 && (
           <button className="iconbtn hover-only" type="button" aria-expanded={showOutput} aria-label={showOutput ? 'Hide output' : 'Show output'} title={showOutput ? 'Hide output' : 'Show output'} onClick={() => setShowOutput((was) => !was)}>
             {showOutput ? <ChevronDown size={13} strokeWidth={1.5} /> : <ChevronRight size={13} strokeWidth={1.5} />}
           </button>
@@ -191,7 +192,7 @@ export function CellView({ cell, index, dragging, onDragStart }: Props) {
       ) : cell.kind === 'chart' ? (
         spec && spec.source && spec.x ? (
           <div className="out">
-            <ChartFigure spec={spec} version={dataVersion} height={200} />
+            <ChartFigure spec={spec} height={200} />
             <div className="foot">
               <span className="sp" />
               <button className="link" type="button" onClick={() => editChart(cell.id, spec)}>
@@ -208,13 +209,33 @@ export function CellView({ cell, index, dragging, onDragStart }: Props) {
           </div>
         )
       ) : (
-        <CodeEditor cell={cell} onRun={run} onNext={runNext} />
+        <LazyEditor cell={cell} onRun={run} onNext={runNext} />
       )}
 
-      {showOutput && <CellOutputs cell={cell} />}
+      {showOutput && <CellOutputs cell={cell} outputs={outputs} />}
     </article>
   );
 }
+
+/** Whether a cell's own data is the same, though it arrived in a new snapshot. */
+function sameCell(a: Cell, b: Cell): boolean {
+  return (
+    a.id === b.id &&
+    a.kind === b.kind &&
+    a.name === b.name &&
+    a.source === b.source &&
+    a.state === b.state &&
+    a.reason === b.reason &&
+    a.problem === b.problem &&
+    a.error === b.error &&
+    a.duration_ms === b.duration_ms &&
+    a.outputs_rev === b.outputs_rev &&
+    (a.chart === b.chart || JSON.stringify(a.chart) === JSON.stringify(b.chart))
+  );
+}
+
+/** A cell re-renders when its own data changes, not whenever the notebook does. */
+export const CellView = memo(CellViewImpl, (a, b) => a.index === b.index && a.dragging === b.dragging && a.onDragStart === b.onDragStart && sameCell(a.cell, b.cell));
 
 /** The result name of a SQL cell. Click it to rename. */
 function SqlName({ cell, renaming, setRenaming }: { cell: Cell; renaming: boolean; setRenaming: (editing: boolean) => void }) {

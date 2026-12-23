@@ -22,6 +22,8 @@ export type ChartMark = 'bar' | 'line' | 'point' | 'area';
 export type Aggregate = 'none' | 'sum' | 'avg' | 'count' | 'median' | 'min' | 'max';
 export type TimeUnit = 'none' | 'day' | 'week' | 'month' | 'quarter' | 'year';
 
+export type ChartOrder = 'none' | 'value_desc' | 'value_asc' | 'label';
+
 export interface ChartSpec {
   source: string;
   mark: ChartMark;
@@ -31,6 +33,12 @@ export interface ChartSpec {
   aggregate: Aggregate;
   time_unit: TimeUnit | null;
   title: string | null;
+  /** How the categories are ordered: as the data comes, by value, or by label. */
+  sort: ChartOrder;
+  /** The bars run left to right instead of up. */
+  horizontal: boolean;
+  /** Coloured bars stack (true) or sit side by side (false). */
+  stacked: boolean;
 }
 
 export interface Cell {
@@ -43,8 +51,16 @@ export interface Cell {
   reason: string | null;
   problem: string | null;
   error: string | null;
-  outputs: Output[];
+  /** Which outputs the cell has. The outputs themselves are fetched separately, by `outputs_rev`. */
+  outputs_rev: number;
   duration_ms: number | null;
+}
+
+/** What a cell produced, as fetched by its id. */
+export interface CellOutputs {
+  id: string;
+  rev: number;
+  outputs: Output[];
 }
 
 export interface NotebookTab {
@@ -117,6 +133,14 @@ export interface AppInfo {
   python: PythonInfo;
   project: Project | null;
   notebook: NotebookView;
+  /** The projects opened before, the most recent first. */
+  recent: string[];
+}
+
+/** A project that was opened, and the projects opened before it. */
+export interface Opened {
+  project: Project;
+  recent: string[];
 }
 
 export interface CatalogItem {
@@ -177,4 +201,7 @@ export const emptyChart = (source = ''): ChartSpec => ({
   aggregate: 'none',
   time_unit: null,
   title: null,
+  sort: 'none',
+  horizontal: false,
+  stacked: true,
 });

@@ -86,7 +86,11 @@ export async function openFolder(): Promise<void> {
     app().toast('error', errorText(err));
     return;
   }
-  if (typeof dir !== 'string') return;
+  if (typeof dir === 'string') await openProject(dir);
+}
+
+/** Opens a project folder, after asking about unsaved notebooks. */
+export async function openProject(path: string): Promise<void> {
   const dirty = app().nb?.tabs.filter((t) => t.dirty) ?? [];
   if (dirty.length) {
     const answer = await askAboutUnsaved(dirty, 'Opening another folder closes every open notebook.');
@@ -94,7 +98,9 @@ export async function openFolder(): Promise<void> {
     if (answer === 'save' && !(await app().act(api.saveAll()))) return;
   }
   try {
-    app().setProject(await api.openProject(dir));
+    const opened = await api.openProject(path);
+    app().setProject(opened.project);
+    app().setRecent(opened.recent);
   } catch (err) {
     app().toast('error', errorText(err));
   }
@@ -215,10 +221,6 @@ export const stop = (): Promise<boolean> => app().act(api.stop());
 export const undo = (): Promise<boolean> => app().act(api.undo());
 export const redo = (): Promise<boolean> => app().act(api.redo());
 
-export async function restartKernel(): Promise<void> {
-  if (await app().act(api.restartKernel())) app().toast('info', 'Python kernel restarted');
-}
-
 // ---- Getting things out ----
 
 export async function copy(text: string, label: string): Promise<void> {
@@ -236,6 +238,15 @@ export async function copyTable(name: string, sort: TableQuery['sort'], filters:
   try {
     const { table, cap } = await fetchForExport({ name, offset: 0, limit: 0, sort, filters }, total);
     await copy(toDelimited(table, separator), `${separator === ',' ? 'CSV' : 'TSV'}${cap}`);
+  } catch (err) {
+    app().toast('error', errorText(err));
+  }
+}
+
+export async function copyRow(name: string, row: number, sort: TableQuery['sort'], filters: Filter[]): Promise<void> {
+  try {
+    const table = await api.fetchTable({ name, offset: row, limit: 1, sort, filters });
+    await copy(toDelimited(table, '\t', false), 'Row');
   } catch (err) {
     app().toast('error', errorText(err));
   }

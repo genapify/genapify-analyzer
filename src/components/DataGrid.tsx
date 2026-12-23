@@ -6,6 +6,7 @@ import { cellText, cellValue, isNumericType, rawText, token } from '../lib/forma
 import { api } from '../lib/ipc';
 import type { ColumnInfo, Filter } from '../lib/types';
 import { useDark } from '../lib/useDark';
+import { useApp } from '../store/app';
 
 const PAGE = 500;
 
@@ -26,18 +27,21 @@ interface Props {
   onSort: (column: string) => void;
   /** A column header was right-clicked, at a point in the window. */
   onHeaderMenu: (column: string, x: number, y: number) => void;
+  /** A cell was right-clicked: its column, its row, its text (or null), and the point in the window. */
+  onCellMenu: (column: string, row: number, text: string | null, x: number, y: number) => void;
 }
 
 /**
  * A window onto the engine. Rows are fetched a page at a time as they scroll into
  * view; sorting and filtering are applied by DuckDB, not here.
  */
-export function DataGrid({ name, rows, columns, sort, filters, version, onSort, onHeaderMenu }: Props) {
+export function DataGrid({ name, rows, columns, sort, filters, version, onSort, onHeaderMenu, onCellMenu }: Props) {
   const dark = useDark();
   const wrap = useRef<HTMLDivElement>(null);
   const editor = useRef<DataEditorRef>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
-  const [widths, setWidths] = useState<Record<string, number>>({});
+  const widths = useApp((s) => s.columnWidths[name]);
+  const setColumnWidth = useApp((s) => s.setColumnWidth);
   const pages = useRef(new Map<number, Page>());
   const pending = useRef(new Map<string, Promise<void>>());
   const generation = useRef(0);
@@ -123,7 +127,7 @@ export function DataGrid({ name, rows, columns, sort, filters, version, onSort, 
         return {
           id: field,
           title: sorted ? `${field} ${sort.desc ? '↓' : '↑'}` : field,
-          width: widths[field] ?? Math.min(260, Math.max(96, field.length * 8 + 44)),
+          width: widths?.[field] ?? Math.min(260, Math.max(96, field.length * 8 + 44)),
           themeOverride: sorted ? { textHeader: token('--ink') } : undefined,
         };
       }),
@@ -221,12 +225,21 @@ export function DataGrid({ name, rows, columns, sort, filters, version, onSort, 
           rowMarkers="number"
           rowMarkerStartIndex={1}
           onHeaderClicked={(col) => onSort(names[col])}
+          onCellContextMenu={([col, row], event) => {
+            event.preventDefault();
+            const box = wrap.current?.querySelector('canvas')?.getBoundingClientRect();
+            const entry = pages.current.get(Math.floor(row / PAGE));
+            if (!box || !entry) return;
+            const value = cellValue(entry.table.getChildAt(col), row % PAGE, entry.table.schema.fields[col].type);
+            const text = value === null || value === undefined ? null : rawText(value);
+            onCellMenu(names[col], row, text, box.left + event.localEventX, box.top + event.localEventY);
+          }}
           onHeaderContextMenu={(col, event) => {
             event.preventDefault();
             const box = wrap.current?.querySelector('canvas')?.getBoundingClientRect();
             if (box) onHeaderMenu(names[col], box.left + event.localEventX, box.top + event.localEventY);
           }}
-          onColumnResize={(_column, newSize, col) => setWidths((w) => ({ ...w, [names[col]]: newSize }))}
+          onColumnResize={(_column, newSize, col) => setColumnWidth(name, names[col], newSize)}
           theme={gridTheme}
           rowHeight={24}
           headerHeight={28}

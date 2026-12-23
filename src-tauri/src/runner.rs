@@ -89,12 +89,14 @@ pub fn start(state: Arc<AppState>, targets: Vec<String>) {
                     }
                     (Ok(outputs), Some(msg)) => {
                         c.outputs = outputs;
+                        c.outputs_rev += 1;
                         c.state = CellState::Error;
                         c.error = Some(msg);
                         failed = true;
                     }
                     (Ok(outputs), None) => {
                         c.outputs = outputs;
+                        c.outputs_rev += 1;
                         c.state = CellState::Ok;
                     }
                     (Err(msg), _) => {

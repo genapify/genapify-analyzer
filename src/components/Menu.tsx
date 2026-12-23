@@ -66,7 +66,7 @@ export function ContextMenu({ at, items, onClose }: { at: { x: number; y: number
 
   if (!at) return null;
   return createPortal(
-    <div ref={ref} role="dialog" aria-label="Column actions" className="popover" style={{ top: position?.top ?? -9999, left: position?.left ?? -9999 }}>
+    <div ref={ref} role="dialog" aria-label="Table actions" className="popover" style={{ top: position?.top ?? -9999, left: position?.left ?? -9999 }}>
       <MenuList items={items} close={onClose} />
     </div>,
     document.body,

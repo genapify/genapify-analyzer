@@ -93,6 +93,8 @@ pub struct AppState {
     pub notify: Box<dyn Fn(NotebookView) + Send + Sync>,
     /// `host:port` of the loopback socket the kernel reaches the engine through.
     pub data_addr: String,
+    /// True while the Python environment is being created.
+    pub setting_up: AtomicBool,
 }
 
 impl AppState {

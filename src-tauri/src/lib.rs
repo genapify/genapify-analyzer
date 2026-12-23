@@ -12,6 +12,7 @@ pub mod sidecar;
 pub mod sql;
 
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use tauri::{Emitter, Manager};
@@ -40,6 +41,7 @@ pub fn run() {
                     let _ = handle.emit("notebook://updated", view);
                 }),
                 data_addr: data_addr.clone(),
+                setting_up: AtomicBool::new(false),
             });
             let sidecar = sidecar::Sidecar::new({
                 let state = state.clone();
@@ -97,10 +99,12 @@ pub fn run() {
             commands::notebook_redo,
             commands::cell_run,
             commands::cells_run,
+            commands::cell_outputs,
             commands::run_stale,
             commands::run_all,
             commands::run_stop,
             commands::kernel_restart,
+            commands::python_setup,
             commands::table_fetch,
             commands::table_count,
             commands::chart_data,

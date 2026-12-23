@@ -1,5 +1,6 @@
 //! A project is a folder: its notebooks and its data files.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -85,32 +86,67 @@ pub fn view_name(file: &str) -> Option<String> {
     Some(stem.to_string())
 }
 
+/// How far below the project folder notebooks and data files are looked for.
+const MAX_DEPTH: usize = 4;
+/// Folders that never hold a project's own files.
+const SKIP_DIRS: [&str; 5] = ["node_modules", "target", ".venv", "venv", "__pycache__"];
+
+/// What a project folder holds: its notebooks and data files, in subfolders too.
 pub fn scan(dir: &Path) -> Result<Project> {
-    let entries = fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
     let mut notebooks = Vec::new();
     let mut files = Vec::new();
+    walk(dir, dir, 0, &mut notebooks, &mut files)?;
+    notebooks.sort();
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    // Two files with the same name in different folders would want the same view: the first one keeps it.
+    let mut taken = HashSet::new();
+    for file in &mut files {
+        if let Some(view) = &file.view {
+            if !taken.insert(view.clone()) {
+                file.view = None;
+            }
+        }
+    }
+    let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| dir.to_string_lossy().to_string());
+    Ok(Project { path: dir.to_string_lossy().to_string(), name, notebooks, files, connections: load_connections(dir) })
+}
+
+fn walk(root: &Path, dir: &Path, depth: usize, notebooks: &mut Vec<String>, files: &mut Vec<ProjectFile>) -> Result<()> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    let mut folders = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            if depth < MAX_DEPTH && !SKIP_DIRS.contains(&name.as_str()) {
+                folders.push(path);
+            }
+            continue;
+        }
         if !path.is_file() {
             continue;
         }
         let Some(ext) = path.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()) else { continue };
-        let name = entry.file_name().to_string_lossy().to_string();
+        // Paths are kept relative to the project folder, with slashes, so that they read the same everywhere.
+        let relative = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
         if ext == NOTEBOOK_EXT {
-            notebooks.push(name);
+            notebooks.push(relative);
         } else if DATA_EXTS.contains(&ext.as_str()) {
             files.push(ProjectFile {
-                view: reader_for(&name).and_then(|_| view_name(&name)),
-                name,
+                view: reader_for(&relative).and_then(|_| view_name(&relative)),
+                name: relative,
                 path: path.to_string_lossy().to_string(),
                 size: entry.metadata().map(|m| m.len()).unwrap_or(0),
             });
         }
     }
-    notebooks.sort();
-    files.sort_by(|a, b| a.name.cmp(&b.name));
-    let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| dir.to_string_lossy().to_string());
-    Ok(Project { path: dir.to_string_lossy().to_string(), name, notebooks, files, connections: load_connections(dir) })
+    for folder in folders {
+        walk(root, &folder, depth + 1, notebooks, files)?;
+    }
+    Ok(())
 }
 
 pub fn load_notebook(path: &Path) -> Result<Notebook> {
@@ -191,6 +227,9 @@ fn sample_notebook() -> Notebook {
         aggregate: "none".to_string(),
         time_unit: None,
         title: None,
+        sort: "none".to_string(),
+        horizontal: false,
+        stacked: true,
     });
     Notebook {
         version: 1,

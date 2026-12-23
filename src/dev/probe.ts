@@ -99,10 +99,12 @@ async function waitForRun() {
 
 // The grid paints its cells, so note what it paints to check the values.
 const drawn: string[] = [];
+const figText: string[] = [];
 const context = CanvasRenderingContext2D.prototype;
 const fillText = context.fillText;
 context.fillText = function (value, ...rest) {
   if (this.canvas?.closest?.('.grid-wrap')) drawn.push(String(value));
+  else if (this.canvas?.closest?.('.fig')) figText.push(String(value));
   return fillText.call(this, value, ...rest);
 };
 
@@ -142,6 +144,9 @@ async function main() {
     topbar: text(document.querySelector('.topbar')),
     status: text(document.querySelector('.status')),
     density: document.documentElement.dataset.density ?? null,
+    editors: document.querySelectorAll('.cell .cm-editor').length,
+    ghosts: document.querySelectorAll('.cell .code.ghost').length,
+    recent: useApp.getState().recent,
   });
   await send('before-run', cellInfo());
 
@@ -176,6 +181,13 @@ async function main() {
     await sleep(500);
     await send('explorer-chart', { canvas: rect(document.querySelector('#panel-explorer .fig canvas')), fields: Array.from(document.querySelectorAll('.builder .field')).map((f) => text(f)) });
 
+    // The same chart, sideways and ordered by value: the categories are drawn largest first.
+    figText.length = 0;
+    useApp.getState().editChart(null, { source: 'top_regions', mark: 'bar', x: 'region', y: 'revenue', color: null, aggregate: 'none', time_unit: null, title: 'Regions', sort: 'value_desc', horizontal: true, stacked: true });
+    await sleep(2000);
+    await send('explorer-chart-sideways', { canvas: rect(document.querySelector('#panel-explorer .fig canvas')), fields: Array.from(document.querySelectorAll('.builder .field')).map((f) => text(f)), labels: figText.filter((t) => /^[A-Z][a-z]+$/.test(t)).slice(0, 8) });
+    useApp.getState().editChart(null, { source: 'top_regions', mark: 'bar', x: 'region', y: 'revenue', color: null, aggregate: 'none', time_unit: null, title: null, sort: 'none', horizontal: false, stacked: true });
+
     byText('#panel-explorer .seg button', 'Profile')?.click();
     await until('the profile', () => document.querySelector('.prow'));
     await send('explorer-profile', Array.from(document.querySelectorAll('.prow')).map((r) => text(r)));
@@ -184,7 +196,7 @@ async function main() {
 
   await step('chart-int64', async () => {
     // A 64-bit integer column on x: the values are BigInt, which the chart has to turn into numbers.
-    useApp.getState().editChart('c6', { source: 'sales_2026', mark: 'bar', x: 'order_id', y: 'amount', color: null, aggregate: 'sum', time_unit: null, title: null });
+    useApp.getState().editChart('c6', { source: 'sales_2026', mark: 'bar', x: 'order_id', y: 'amount', color: null, aggregate: 'sum', time_unit: null, title: null, sort: 'none', horizontal: false, stacked: true });
     await sleep(900);
     await send('chart-int64', { canvas: rect(document.querySelector('#panel-explorer .fig canvas')) });
     useApp.getState().editChart(null);
@@ -215,8 +227,12 @@ async function main() {
   });
 
   await step('editor', async () => {
-    const area = document.querySelector<HTMLElement>('#cell-c3 .cm-content');
-    if (!area) throw new Error('no editor');
+    // An editor mounts when its cell comes near the viewport; one that has not is plain text until it is clicked.
+    let area = document.querySelector<HTMLElement>('#cell-c3 .cm-content');
+    if (!area) {
+      document.querySelector<HTMLElement>('#cell-c3 .code.ghost')?.click();
+      area = await until('the editor', () => document.querySelector<HTMLElement>('#cell-c3 .cm-content'));
+    }
     area.focus();
     await sleep(200);
     // Put the caret at the end of the code, then type a comment on a new line.
@@ -242,6 +258,14 @@ async function main() {
       throw new Error('the edit did not reach the backend');
     }
     await send('typed', { code: text(document.querySelector('#cell-c3 .code')).slice(-40), head: text(document.querySelector('#cell-c3 .cellhead')), active: useApp.getState().activeCell });
+
+    // Tab indents the line the caret is on.
+    const lastLine = () => Array.from(document.querySelectorAll('#cell-c3 .cm-line')).pop()?.textContent ?? '';
+    const before = lastLine();
+    area.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', bubbles: true, cancelable: true }));
+    await sleep(150);
+    const after = lastLine();
+    await send('tab-indent', { before, after });
     area.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', metaKey: true, bubbles: true, cancelable: true }));
     await until('the keyboard run', () => document.querySelector('#cell-c3')?.classList.contains('g-ok'), 30000);
     await sleep(300);
@@ -365,12 +389,19 @@ async function main() {
     const scroller = document.querySelector<HTMLElement>('.grid-wrap .dvn-scroller')!;
     const box = scroller.getBoundingClientRect();
     scroller.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: box.left + 120, clientY: box.top + 14, button: 2 }));
-    const columnMenu = await until('the column menu', () => document.querySelector('[aria-label="Column actions"]'), 5000);
+    const columnMenu = await until('the column menu', () => document.querySelector('[aria-label="Table actions"]'), 5000);
     await sleep(100);
     await send('column-menu', { items: Array.from(columnMenu.querySelectorAll('.menu-item')).map(text) });
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
     await sleep(100);
-    await send('column-menu-closed', { open: !!document.querySelector('[aria-label="Column actions"]') });
+    await send('column-menu-closed', { open: !!document.querySelector('[aria-label="Table actions"]') });
+
+    scroller.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: box.left + 120, clientY: box.top + 50, button: 2 }));
+    const cellMenu = await until('the cell menu', () => document.querySelector('[aria-label="Table actions"]'), 5000);
+    await sleep(100);
+    await send('cell-menu', { items: Array.from(cellMenu.querySelectorAll('.menu-item')).map(text) });
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await sleep(100);
 
     byText('#panel-explorer .seg button', 'Profile')?.click();
     const topValue = await until('a common value', () => document.querySelector<HTMLElement>('#panel-explorer .topval'));

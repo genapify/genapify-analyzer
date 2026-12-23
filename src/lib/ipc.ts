@@ -8,11 +8,13 @@ import type {
   AppInfo,
   CatalogItem,
   CellKind,
+  CellOutputs,
   ChartSpec,
   ColumnInfo,
   ColumnProfile,
   ConnectionInput,
   NotebookView,
+  Opened,
   Project,
   TableInfo,
   TableQuery,
@@ -27,7 +29,7 @@ async function arrow(cmd: string, args: Record<string, unknown>): Promise<Table>
 
 export const api = {
   info: () => call<AppInfo>('app_info'),
-  openProject: (path: string) => call<Project>('project_open', { path }),
+  openProject: (path: string) => call<Opened>('project_open', { path }),
   openNotebook: (path: string) => call<NotebookView>('notebook_open', { path }),
   createNotebook: (name: string) => call<NotebookView>('notebook_create', { name }),
   saveNotebook: () => call<NotebookView>('notebook_save'),
@@ -51,12 +53,14 @@ export const api = {
   undo: () => call<NotebookView>('notebook_undo'),
   redo: () => call<NotebookView>('notebook_redo'),
 
+  cellOutputs: (id: string) => call<CellOutputs>('cell_outputs', { id }),
   runCell: (id: string) => call<void>('cell_run', { id }),
   runCells: (ids: string[]) => call<void>('cells_run', { ids }),
   runStale: () => call<void>('run_stale'),
   runAll: () => call<void>('run_all'),
   stop: () => call<void>('run_stop'),
   restartKernel: () => call<void>('kernel_restart'),
+  setupPython: () => call<void>('python_setup'),
 
   catalog: () => call<CatalogItem[]>('catalog'),
   tableInfo: (name: string) => call<TableInfo>('table_info', { name }),
@@ -74,6 +78,8 @@ export const api = {
 
   onNotebook: (cb: (view: NotebookView) => void): Promise<UnlistenFn> =>
     listen<NotebookView>('notebook://updated', (event) => cb(event.payload)),
+  /** A line of output from the tools that set Python up. */
+  onPythonSetup: (cb: (line: string) => void): Promise<UnlistenFn> => listen<string>('python://setup', (event) => cb(event.payload)),
   /** The window was asked to close while notebooks have unsaved changes. */
   onQuit: (cb: () => void): Promise<UnlistenFn> => listen('app://quit-requested', () => cb()),
 };

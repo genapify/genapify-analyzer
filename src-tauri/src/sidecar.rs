@@ -254,21 +254,77 @@ fn push_bundle(outputs: &mut Vec<Output>, data: &Value) {
     outputs.push(Output::Text { text: data.to_string() });
 }
 
-/// Finds the Python interpreter and the directory that holds `analyzer_kernel`.
-pub fn resolve_python() -> Option<(PathBuf, PathBuf)> {
-    let module_dir = std::env::var_os("ANALYZER_SIDECAR_DIR").map(PathBuf::from).or_else(|| {
+/// The directory that holds `analyzer_kernel`.
+pub fn module_dir() -> Option<PathBuf> {
+    std::env::var_os("ANALYZER_SIDECAR_DIR").map(PathBuf::from).or_else(|| {
         let exe = std::env::current_exe().ok()?;
         exe.ancestors()
             .skip(1)
             .take(6)
             .map(|dir| dir.join("sidecar"))
             .find(|dir| dir.join("analyzer_kernel").is_dir())
-    })?;
+    })
+}
+
+/// The interpreter inside a virtual environment.
+fn venv_python(venv: &Path) -> PathBuf {
+    venv.join(if cfg!(windows) { "Scripts/python.exe" } else { "bin/python" })
+}
+
+/// Finds the Python interpreter and the directory that holds `analyzer_kernel`.
+pub fn resolve_python() -> Option<(PathBuf, PathBuf)> {
+    let module_dir = module_dir()?;
     if let Some(python) = std::env::var_os("ANALYZER_PYTHON") {
         return Some((PathBuf::from(python), module_dir));
     }
-    let venv = module_dir.join(".venv").join(if cfg!(windows) { "Scripts/python.exe" } else { "bin/python" });
+    let venv = venv_python(&module_dir.join(".venv"));
     venv.is_file().then_some((venv, module_dir))
+}
+
+/// Creates the virtual environment the app runs Python in and installs the
+/// kernel's packages into it. `on_line` hears every line the tools print.
+pub fn setup_python(venv: &Path, requirements: &Path, on_line: &(dyn Fn(&str) + Sync)) -> Result<(), String> {
+    let venv = venv.to_string_lossy().to_string();
+    let requirements = requirements.to_string_lossy().to_string();
+    let python = venv_python(Path::new(&venv)).to_string_lossy().to_string();
+    if which("uv").is_some() {
+        run("uv", &["venv", "--python", "3.12", &venv], on_line)?;
+        run("uv", &["pip", "install", "--python", &python, "-r", &requirements], on_line)
+    } else {
+        let system = ["python3", "python"].into_iter().find(|p| which(p).is_some()).ok_or("Python 3 was not found. Install it, or install uv, and try again.")?;
+        run(system, &["-m", "venv", &venv], on_line)?;
+        run(&python, &["-m", "pip", "install", "-r", &requirements], on_line)
+    }
+}
+
+fn which(program: &str) -> Option<()> {
+    Command::new(program).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().ok().filter(|s| s.success()).map(|_| ())
+}
+
+/// Runs a tool to the end, passing on what it prints. Fails when it does.
+fn run(program: &str, args: &[&str], on_line: &(dyn Fn(&str) + Sync)) -> Result<(), String> {
+    on_line(&format!("$ {program} {}", args.join(" ")));
+    let mut child = Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run {program}: {e}"))?;
+    let out = child.stdout.take().ok_or("the tool has no output")?;
+    let err = child.stderr.take().ok_or("the tool has no output")?;
+    let lines = std::thread::scope(|scope| {
+        scope.spawn(|| for line in BufReader::new(out).lines().map_while(Result::ok) { on_line(&line) });
+        for line in BufReader::new(err).lines().map_while(Result::ok) {
+            on_line(&line);
+        }
+    });
+    let _ = lines;
+    let status = child.wait().map_err(|e| format!("{program} did not finish: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{program} failed{}", status.code().map(|c| format!(" with code {c}")).unwrap_or_default()))
+    }
 }
 
 pub fn python_version(python: &Path) -> Option<String> {

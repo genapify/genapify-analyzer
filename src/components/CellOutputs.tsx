@@ -14,12 +14,12 @@ const PREVIEW_ROWS = 5;
 /** How tall printed output is before it is cut off, in pixels. Matches `.out-text` in the stylesheet. */
 const TEXT_CAP = 240;
 
-export function CellOutputs({ cell }: { cell: Cell }) {
-  if (!cell.outputs.length) return null;
+export function CellOutputs({ cell, outputs }: { cell: Cell; outputs: Output[] }) {
+  if (!outputs.length) return null;
   const dim = cell.state === 'stale' || cell.state === 'blocked' || cell.state === 'error';
   return (
     <div className={`outs ${dim ? 'dim' : ''}`}>
-      {cell.outputs.map((output, i) => (
+      {outputs.map((output, i) => (
         <OutputView key={i} output={output} stamp={cell.duration_ms} />
       ))}
     </div>

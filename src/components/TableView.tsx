@@ -41,7 +41,7 @@ export function TableView({ name }: { name: string }) {
   const [filtered, setFiltered] = useState<number | null>(null);
   const [draft, setDraft] = useState<Filter>({ column: '', op: 'contains', value: '' });
   const [filterOpen, setFilterOpen] = useState(false);
-  const [menu, setMenu] = useState<{ x: number; y: number; column: string } | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; column: string; row?: number; text?: string | null } | null>(null);
 
   useEffect(() => {
     setDraft({ column: '', op: 'contains', value: '' });
@@ -102,6 +102,19 @@ export function TableView({ name }: { name: string }) {
           setFilterOpen(true);
         },
       },
+      { label: 'Copy column name', onSelect: () => void actions.copy(column, 'Column name') },
+    ];
+  };
+
+  // What a right-click on a cell offers: the cell, its row, and the rows that share its value.
+  const cellItems = (column: string, row: number, text: string | null): MenuItem[] => {
+    const value = text ?? '';
+    const missing = text === null;
+    return [
+      { label: 'Copy cell', disabled: missing, onSelect: () => void actions.copy(value, 'Cell') },
+      { label: 'Copy row', onSelect: () => void actions.copyRow(name, row, sort, filters) },
+      { label: missing ? 'Show rows where this is empty' : 'Filter by this value', onSelect: () => setFilters(name, [...filters, { column, op: missing ? 'is_null' : 'eq', value }]) },
+      { label: missing ? 'Hide rows where this is empty' : 'Exclude this value', onSelect: () => setFilters(name, [...filters, { column, op: missing ? 'not_null' : 'neq', value }]) },
       { label: 'Copy column name', onSelect: () => void actions.copy(column, 'Column name') },
     ];
   };
@@ -230,6 +243,7 @@ export function TableView({ name }: { name: string }) {
         version={dataVersion}
         onSort={(column) => toggleSort(name, column)}
         onHeaderMenu={(column, x, y) => setMenu({ x, y, column })}
+        onCellMenu={(column, row, text, x, y) => setMenu({ x, y, column, row, text })}
       />
 
       <div className="foot">
@@ -243,7 +257,7 @@ export function TableView({ name }: { name: string }) {
         )}
       </div>
 
-      <ContextMenu at={menu} items={menu ? columnItems(menu.column) : []} onClose={() => setMenu(null)} />
+      <ContextMenu at={menu} items={!menu ? [] : menu.row === undefined ? columnItems(menu.column) : cellItems(menu.column, menu.row, menu.text ?? null)} onClose={() => setMenu(null)} />
     </div>
   );
 }

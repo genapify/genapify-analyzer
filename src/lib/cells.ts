@@ -22,7 +22,7 @@ export const cellElement = (id: string): HTMLElement | null => document.getEleme
 
 /** Puts the caret in a cell's editor, or on the cell itself when it has none. */
 export function enterCell(el: HTMLElement): void {
-  const editor = el.querySelector<HTMLElement>('.cm-content');
+  const editor = el.querySelector<HTMLElement>('.cm-content, .code.ghost');
   if (editor) editor.focus();
   else {
     const view = el.querySelector<HTMLElement>('.md-view');

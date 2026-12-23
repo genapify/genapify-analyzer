@@ -41,11 +41,15 @@ export function buildCommands(): Command[] {
     add({ id: 'run-cell', group: 'Run', title: `Run cell ${number}`, keywords: 'execute', shortcut: '⌘↵', disabled: running, run: () => actions.runCell(active.id) });
   }
   add({ id: 'stop', group: 'Run', title: 'Stop the run', keywords: 'cancel interrupt', shortcut: '⌘.', disabled: !running, run: () => void actions.stop() });
-  add({ id: 'restart-kernel', group: 'Run', title: 'Restart Python kernel', keywords: 'reset', disabled: running, run: () => void actions.restartKernel() });
+  add({ id: 'restart-kernel', group: 'Run', title: 'Restart Python kernel', keywords: 'reset', disabled: running, run: () => void s.restartKernel() });
 
   add({ id: 'save', group: 'Notebook', title: 'Save notebook', shortcut: '⌘S', disabled: !nb?.dirty, run: () => void actions.save() });
   add({ id: 'new-notebook', group: 'Notebook', title: 'New notebook', keywords: 'create add', disabled: running, run: () => void actions.newNotebook() });
   add({ id: 'open-folder', group: 'Notebook', title: 'Open project folder…', keywords: 'project change', disabled: running, run: () => void actions.openFolder() });
+  for (const path of s.recent) {
+    if (path === s.project?.path) continue;
+    add({ id: `open-project-${path}`, group: 'Notebook', title: `Open project ${path.split(/[\\/]/).pop()}`, keywords: 'recent folder switch', disabled: running, run: () => void actions.openProject(path) });
+  }
   for (const file of s.project?.notebooks ?? []) {
     const path = joinPath(s.project!.path, file);
     add({ id: `open-${path}`, group: 'Notebook', title: `Open notebook ${stripExtension(file)}`, keywords: 'switch', disabled: running || path === nb?.path, run: () => void actions.openNotebook(path) });
@@ -66,7 +70,7 @@ export function buildCommands(): Command[] {
     if (active.kind === 'chart' && active.chart) {
       add({ id: 'cell-chart', group: `Cell ${number}`, title: `Edit chart in cell ${number}`, keywords: 'explorer builder', run: () => s.editChart(active.id, active.chart!) });
     }
-    const table = active.outputs.find((o) => o.type === 'table');
+    const table = (useApp.getState().outputs[active.id]?.outputs ?? []).find((o) => o.type === 'table');
     if (table && table.type === 'table') {
       add({ id: 'cell-pin', group: `Cell ${number}`, title: `Explore ${table.name}`, keywords: 'pin explorer open', run: () => s.pin(table.name) });
     }

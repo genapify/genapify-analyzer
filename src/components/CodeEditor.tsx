@@ -1,5 +1,7 @@
-import { useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import CodeMirror from '@uiw/react-codemirror';
+import { acceptCompletion } from '@codemirror/autocomplete';
+import { indentLess, indentMore } from '@codemirror/commands';
 import { python } from '@codemirror/lang-python';
 import { PostgreSQL, sql } from '@codemirror/lang-sql';
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
@@ -59,7 +61,13 @@ function toCell(view: EditorView): boolean {
   return true;
 }
 
-export function CodeEditor({ cell, onRun, onNext }: { cell: Cell; onRun: () => void; onNext: () => void }) {
+interface EditorProps {
+  cell: Cell;
+  onRun: () => void;
+  onNext: () => void;
+}
+
+export function CodeEditor({ cell, onRun, onNext, autoFocus }: EditorProps & { autoFocus?: boolean }) {
   const { draft, change, flush } = useDraft(cell.id, cell.source);
   const schema = useApp((s) => s.schema);
   const isSql = cell.kind === 'sql';
@@ -94,6 +102,8 @@ export function CodeEditor({ cell, onRun, onNext }: { cell: Cell; onRun: () => v
               return true;
             },
           },
+          // Tab indents, after taking a completion if one is open. Escape is the way out, and then Tab moves focus on.
+          { key: 'Tab', run: (view) => acceptCompletion(view) || indentMore(view), shift: indentLess },
           { key: 'Escape', run: toCell },
           { key: 'ArrowUp', run: (view) => leave(view, -1) },
           { key: 'ArrowDown', run: (view) => leave(view, 1) },
@@ -124,6 +134,7 @@ export function CodeEditor({ cell, onRun, onNext }: { cell: Cell; onRun: () => v
   return (
     <CodeMirror
       className="code"
+      autoFocus={autoFocus}
       value={draft}
       onChange={change}
       onBlur={flush}
@@ -131,5 +142,47 @@ export function CodeEditor({ cell, onRun, onNext }: { cell: Cell; onRun: () => v
       theme="none"
       basicSetup={basicSetup}
     />
+  );
+}
+
+/**
+ * Shows a cell's code as plain text until the cell comes near the viewport or
+ * is clicked, and mounts the real editor then. A long notebook only pays for
+ * the editors that are in view; once mounted, an editor stays.
+ */
+export function LazyEditor(props: EditorProps) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [mounted, setMounted] = useState(false);
+  // The caret goes into the editor when the user asked for it, not when it merely scrolled into view.
+  const [wanted, setWanted] = useState(false);
+  const active = useApp((s) => s.activeCell === props.cell.id);
+  const open = () => {
+    setWanted(true);
+    setMounted(true);
+  };
+
+  useEffect(() => {
+    if (mounted) return;
+    if (active) {
+      setMounted(true);
+      return;
+    }
+    const el = ref.current;
+    if (!el) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) setMounted(true);
+      },
+      { root: document.getElementById('nb-body'), rootMargin: '600px 0px' },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [mounted, active]);
+
+  if (mounted) return <CodeEditor {...props} autoFocus={wanted} />;
+  return (
+    <div ref={ref} className="code ghost" tabIndex={0} role="textbox" aria-label="Code" aria-readonly onClick={open} onFocus={open}>
+      {props.cell.source}
+    </div>
   );
 }

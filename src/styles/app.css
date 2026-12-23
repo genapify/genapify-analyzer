@@ -611,6 +611,17 @@ button.row:hover,
   font-size: var(--fs-xs);
   color: var(--ink-3);
 }
+/* Code shown before its editor is mounted: the same type, so the cell keeps its height. */
+.code.ghost {
+  padding: var(--pad) 12px;
+  font: 400 var(--code) / 1.6 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  cursor: text;
+}
+.code.ghost:focus {
+  outline: none;
+}
 .dropline {
   position: absolute;
   left: 0;
@@ -1556,6 +1567,11 @@ button.chip:hover {
 }
 .python-pop .btn {
   align-self: flex-start;
+}
+.python-line {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Popovers, menus, dialogs, toasts, palette */

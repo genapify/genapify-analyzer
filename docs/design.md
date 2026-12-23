@@ -43,14 +43,16 @@ Reactive, in the style of marimo, triggered on demand.
 - **Keyboard.** Cmd+Enter runs the cell and its dependents, Shift+Enter runs and moves on, Cmd+Shift+Enter runs everything stale, Cmd+. stops, Cmd+S saves, Cmd+F finds, Cmd+/ lists every shortcut. Escape leaves the editor; the arrows then move between cells, and Enter returns. Up and Down at the first or last line of an editor move to the cell above or below.
 - **Markdown.** Rendered by default, edited on click; Cmd+Enter or Escape finishes.
 - **Output.** Long text can be expanded and copied. A chevron in the header hides or shows a cell's output.
+- **Editing.** Tab indents and Shift+Tab unindents; a completion that is open is taken first. Escape leaves the editor, and Tab then moves focus on.
+- **Large notebooks.** Outputs are fetched per cell when they change, a cell re-renders only when its own data changes, and an editor mounts when its cell comes near the viewport.
 
 ## Explorer
 
 - **Pinned results.** Tabs that reference tables, not snapshots. They update when upstream cells re-run. A tab whose table was renamed or deleted says so.
 - **Table.** Glide Data Grid as a window onto the engine: rows are fetched in pages, and sorting and filtering are pushed down as SQL over the pinned view. A Filter popover holds the filters. A Copy menu copies the selection (fetching pages it has not loaded), copies all rows as TSV or CSV, copies the query behind the current sort and filter as SQL, or exports CSV.
-- **Chart.** A small builder (mark, X, Y, aggregation, colour, title) that emits a Vega-Lite spec, with aggregations run in DuckDB. The draft is kept while you move around, and "Add to notebook" inserts a Chart cell that reads the same table.
+- **Chart.** A small builder (mark, X, Y, aggregation, colour, order, direction, stacked or side by side, title) that emits a Vega-Lite spec, with aggregations run in DuckDB. The draft is kept while you move around, and "Add to notebook" inserts a Chart cell that reads the same table.
 - **Profile.** One row per column: type, distinct count, null share, min / max / mean, and a distribution sparkline. A text column's commonest values are bars; clicking one filters the table by it.
-- **Column menu.** Right-click a column header to sort, to filter by that column, or to copy its name.
+- **Column menu.** Right-click a column header to sort, to filter by that column, or to copy its name. Right-click a cell to copy it or its row, or to filter by its value. Column widths are remembered per table.
 
 ## Sources
 
@@ -58,13 +60,15 @@ Reactive, in the style of marimo, triggered on demand.
 - The catalog shows row counts. Every row has a menu: Query adds a SQL cell that reads the table or the data file, Explore pins it, Copy name copies its name.
 - A data file the engine can read (CSV, TSV, Parquet, JSON) is a view named after the file, so it is queried and explored without a reader function.
 - Connections: "Add connection" attaches a SQLite or DuckDB file under a name and remembers it in the project (`connections.json`). A PostgreSQL string is attached for the session and not saved. The tables of an attached database are in the catalog as `name.schema.table`.
+- Notebooks and data files in subfolders are listed by their path inside the project, four levels deep.
 - When the column is collapsed, each rail icon reopens it at its section.
 
 ## Feedback
 
 - Failures and confirmations appear as toasts above the status bar, and go away by themselves or at a click.
 - Closing a notebook, opening another folder or quitting with unsaved changes asks whether to save.
-- The status bar shows run progress, and a Python popover with the interpreter's path and a Restart kernel button.
+- The status bar shows run progress, and a Python popover with the interpreter's path and a Restart kernel button. When Python is missing, the popover offers to create the environment and install the packages.
+- The command palette lists the projects opened before.
 
 ## Assistant
 

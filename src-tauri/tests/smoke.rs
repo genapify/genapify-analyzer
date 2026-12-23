@@ -33,6 +33,7 @@ fn runs_the_sample_notebook() {
         python: Mutex::new(PythonInfo::default()),
         notify: Box::new(|_| {}),
         data_addr: data_addr.clone(),
+        setting_up: std::sync::atomic::AtomicBool::new(false),
     });
     let sidecar = Sidecar::new({
         let state = state.clone();

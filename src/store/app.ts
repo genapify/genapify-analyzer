@@ -5,7 +5,7 @@ import { create } from 'zustand';
 import { findMatches, keepIndex, type Match } from '../lib/find';
 import { api } from '../lib/ipc';
 import { applyPrefs, loadPrefs, type Prefs, type ThemePref } from '../lib/theme';
-import type { CatalogItem, Cell, ChartSpec, ConnectionInput, Filter, NotebookView, Project, PythonInfo } from '../lib/types';
+import type { CatalogItem, Cell, CellOutputs, ChartSpec, ConnectionInput, Filter, NotebookView, Output, Project, PythonInfo } from '../lib/types';
 
 export type ExplorerView = 'table' | 'chart' | 'profile';
 export type PaneId = 'sources' | 'notebook' | 'explorer' | 'assistant';
@@ -51,6 +51,14 @@ interface AppState {
   view: ExplorerView;
   /** Sort and filters, per pinned table. */
   tables: Record<string, TableState>;
+  /** What each cell produced, by cell id. Fetched when a snapshot says a cell's outputs are new. */
+  outputs: Record<string, CellOutputs>;
+  /** The projects opened before, the most recent first. */
+  recent: string[];
+  /** The Python environment being created: its progress, or why it failed. */
+  setup: { running: boolean; line: string; error: string | null } | null;
+  /** Column widths per table, as the user set them. */
+  columnWidths: Record<string, Record<string, number>>;
   /** The chart cell the Explorer's builder is editing, if any. */
   builderCell: string | null;
   /** The chart being built, per source table, kept while the user moves around. */
@@ -77,6 +85,11 @@ interface AppState {
   dismissToast: (id: number) => void;
   refreshCatalog: () => Promise<void>;
   setProject: (project: Project) => void;
+  setRecent: (recent: string[]) => void;
+  /** Restarts the kernel, and takes up the Python it finds afterwards. */
+  restartKernel: () => Promise<void>;
+  /** Creates the Python environment and installs the kernel's packages. */
+  setupPython: () => Promise<void>;
   /** Attaches a database. True when it worked. */
   addConnection: (input: ConnectionInput) => Promise<boolean>;
   removeConnection: (name: string) => Promise<boolean>;
@@ -86,6 +99,7 @@ interface AppState {
   /** Makes a pinned result active without changing the view. */
   selectPin: (name: string) => void;
   setView: (view: ExplorerView) => void;
+  setColumnWidth: (name: string, column: string, width: number) => void;
   setSort: (name: string, sort: TableState['sort']) => void;
   setFilters: (name: string, filters: Filter[]) => void;
   /** Sorts by a column: ascending, then descending, then not at all. */
@@ -125,6 +139,31 @@ function findOver(find: FindState, cells: Cell[]): FindState {
   return { ...find, matches, index: keepIndex(matches, find.matches[find.index], find.index) };
 }
 
+const WIDTHS_KEY = 'analyzer-column-widths-v1';
+
+function loadWidths(): Record<string, Record<string, number>> {
+  try {
+    const saved = JSON.parse(localStorage.getItem(WIDTHS_KEY) ?? '{}');
+    return saved && typeof saved === 'object' ? saved : {};
+  } catch {
+    return {};
+  }
+}
+
+const NO_OUTPUTS: Output[] = [];
+
+/** What a cell produced. Until they arrive, it has none. */
+export const useOutputs = (cellId: string): Output[] => useApp((s) => s.outputs[cellId]?.outputs ?? NO_OUTPUTS);
+
+function fetchOutputs(id: string): void {
+  api
+    .cellOutputs(id)
+    .then((fresh) =>
+      useApp.setState((s) => (fresh.rev >= (s.outputs[id]?.rev ?? -1) ? { outputs: { ...s.outputs, [id]: fresh } } : s)),
+    )
+    .catch(() => undefined);
+}
+
 let toastSeq = 0;
 let requestSeq = 0;
 const toastTimers = new Map<number, number>();
@@ -149,6 +188,10 @@ export const useApp = create<AppState>()((set, get) => ({
   builderCell: null,
   chartDrafts: {},
   tables: {},
+  outputs: {},
+  columnWidths: loadWidths(),
+  recent: [],
+  setup: null,
   prefs: loadPrefs(),
   toasts: [],
   dataVersion: 0,
@@ -163,8 +206,9 @@ export const useApp = create<AppState>()((set, get) => ({
   init: async () => {
     try {
       const info = await api.info();
-      set({ python: info.python, project: info.project, nb: info.notebook, version: info.version });
+      set({ python: info.python, project: info.project, nb: info.notebook, version: info.version, recent: info.recent });
       await api.onNotebook((view) => get().apply(view));
+      await api.onPythonSetup((line) => set((s) => (s.setup?.running ? { setup: { ...s.setup, line } } : s)));
       await get().refreshCatalog();
     } catch (err) {
       get().toast('error', `Could not start: ${errorText(err)}`);
@@ -175,13 +219,20 @@ export const useApp = create<AppState>()((set, get) => ({
   apply: (view) => {
     const prev = get().nb;
     if (prev && view.seq < prev.seq) return;
+    // Outputs are large, so the snapshot only says which ones are new. A cell that never ran has none.
+    const known = get().outputs;
+    const stale = view.cells.filter((c) => c.outputs_rev > 0 && (known[c.id]?.rev ?? 0) !== c.outputs_rev);
+    const switched = !!prev && (prev.path !== view.path || prev.active !== view.active);
     set((s) => ({
       nb: view,
+      // The outputs of notebooks that are no longer shown are dropped when the notebook changes.
+      outputs: switched ? Object.fromEntries(Object.entries(s.outputs).filter(([id]) => view.cells.some((c) => c.id === id))) : s.outputs,
       activeCell: s.activeCell && view.cells.some((c) => c.id === s.activeCell) ? s.activeCell : null,
       builderCell: s.builderCell && view.cells.some((c) => c.id === s.builderCell) ? s.builderCell : null,
       find: s.find.open ? findOver(s.find, view.cells) : s.find,
       selected: s.selected.every((id) => view.cells.some((c) => c.id === id)) ? s.selected : s.selected.filter((id) => view.cells.some((c) => c.id === id)),
     }));
+    for (const cell of stale) fetchOutputs(cell.id);
     // A finished run can add or drop tables.
     if (prev?.running && !view.running) {
       set((s) => ({ dataVersion: s.dataVersion + 1 }));
@@ -243,6 +294,7 @@ export const useApp = create<AppState>()((set, get) => ({
       builderCell: null,
       chartDrafts: {},
       tables: {},
+      outputs: {},
       activeCell: null,
       selected: [],
       anchor: null,
@@ -271,6 +323,26 @@ export const useApp = create<AppState>()((set, get) => ({
     }
   },
 
+  setRecent: (recent) => set({ recent }),
+
+  restartKernel: async () => {
+    if (!(await get().act(api.restartKernel()))) return;
+    set({ python: (await api.info()).python });
+    get().toast('info', 'Python kernel restarted');
+  },
+
+  setupPython: async () => {
+    set({ setup: { running: true, line: 'Starting…', error: null } });
+    try {
+      await api.setupPython();
+      set({ setup: null });
+      get().toast('info', 'Python is set up');
+      await get().restartKernel();
+    } catch (err) {
+      set({ setup: { running: false, line: '', error: errorText(err) } });
+    }
+  },
+
   setPython: (python) => set({ python }),
 
   pin: (name) =>
@@ -292,6 +364,17 @@ export const useApp = create<AppState>()((set, get) => ({
   selectPin: (name) => set({ activePin: name }),
 
   setView: (view) => set({ view }),
+
+  setColumnWidth: (name, column, width) =>
+    set((s) => {
+      const columnWidths = { ...s.columnWidths, [name]: { ...s.columnWidths[name], [column]: width } };
+      try {
+        localStorage.setItem(WIDTHS_KEY, JSON.stringify(columnWidths));
+      } catch {
+        // Forgetting the widths is not worth reporting.
+      }
+      return { columnWidths };
+    }),
 
   setSort: (name, sort) => set((s) => ({ tables: { ...s.tables, [name]: { sort, filters: s.tables[name]?.filters ?? [] } } })),
 
