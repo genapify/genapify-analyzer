@@ -1,0 +1,277 @@
+//! The Python sidecar: one process that runs Python cells and answers analysis requests.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex};
+
+use serde::Serialize;
+use serde_json::{json, Value};
+use tokio::sync::oneshot;
+
+use crate::notebook::Output;
+use crate::sql::Analysis;
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct PythonInfo {
+    pub available: bool,
+    pub version: Option<String>,
+    pub path: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct PythonOutcome {
+    pub outputs: Vec<Output>,
+    /// Tables this cell now exposes to the engine.
+    pub registered: Vec<String>,
+    /// Set only when the kernel itself failed; a cell that raised is reported through `outputs`.
+    pub error: Option<String>,
+}
+
+type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>;
+type OnOutput = Arc<dyn Fn() + Send + Sync>;
+
+struct Exec {
+    done: oneshot::Sender<PythonOutcome>,
+    outputs: Vec<Output>,
+    registered: Vec<String>,
+}
+
+struct Inner {
+    child: Child,
+    stdin: ChildStdin,
+}
+
+pub struct Sidecar {
+    inner: Mutex<Option<Inner>>,
+    pending: Pending,
+    exec: Arc<Mutex<Option<Exec>>>,
+    on_output: OnOutput,
+}
+
+impl Sidecar {
+    /// `on_output` is called whenever the running cell produced something to show.
+    pub fn new(on_output: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Sidecar {
+            inner: Mutex::new(None),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            exec: Arc::new(Mutex::new(None)),
+            on_output: Arc::new(on_output),
+        })
+    }
+
+    pub fn start(self: &Arc<Self>, python: &Path, module_dir: &Path, data_addr: &str) -> Result<(), String> {
+        self.shutdown();
+        let mut child = Command::new(python)
+            .args(["-m", "analyzer_kernel"])
+            .env("PYTHONPATH", module_dir)
+            .env("ANALYZER_DATA_ADDR", data_addr)
+            .env("PYTHONUNBUFFERED", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("cannot start {}: {e}", python.display()))?;
+        let stdin = child.stdin.take().ok_or("the kernel has no stdin")?;
+        let stdout = child.stdout.take().ok_or("the kernel has no stdout")?;
+        let stderr = child.stderr.take().ok_or("the kernel has no stderr")?;
+        *self.inner.lock().unwrap() = Some(Inner { child, stdin });
+
+        let pending = self.pending.clone();
+        let exec = self.exec.clone();
+        let on_output = self.on_output.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                match serde_json::from_str::<Value>(&line) {
+                    Ok(msg) => handle(msg, &pending, &exec, &on_output),
+                    Err(_) if !line.trim().is_empty() => eprintln!("[python] {line}"),
+                    Err(_) => {}
+                }
+            }
+            // The process ended: release anything waiting on it.
+            if let Some(ex) = exec.lock().unwrap().take() {
+                let _ = ex.done.send(PythonOutcome { error: Some("the Python kernel stopped".to_string()), ..Default::default() });
+            }
+            for (_, tx) in pending.lock().unwrap().drain() {
+                let _ = tx.send(Value::Null);
+            }
+        });
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                eprintln!("[python] {line}");
+            }
+        });
+        Ok(())
+    }
+
+    /// Asks the kernel which names a Python cell defines and uses.
+    pub async fn analyze(&self, source: &str) -> Result<Analysis, String> {
+        let rx = {
+            let mut guard = self.inner.lock().unwrap();
+            let inner = guard.as_mut().ok_or("Python is not running")?;
+            let id = uuid::Uuid::new_v4().to_string();
+            let (tx, rx) = oneshot::channel();
+            self.pending.lock().unwrap().insert(id.clone(), tx);
+            inner.send(&json!({ "type": "analyze", "id": id, "source": source }))?;
+            rx
+        };
+        let msg = rx.await.map_err(|_| "the Python kernel stopped".to_string())?;
+        serde_json::from_value(msg).map_err(|e| format!("bad analysis reply: {e}"))
+    }
+
+    /// Runs a cell and resolves when it finishes. Outputs arrive through `on_output` as they come.
+    pub async fn execute(&self, cell: &str, source: &str) -> Result<PythonOutcome, String> {
+        let rx = {
+            let mut guard = self.inner.lock().unwrap();
+            let inner = guard.as_mut().ok_or("Python is not running")?;
+            let (tx, rx) = oneshot::channel();
+            *self.exec.lock().unwrap() = Some(Exec { done: tx, outputs: Vec::new(), registered: Vec::new() });
+            inner.send(&json!({ "type": "execute", "cell": cell, "source": source }))?;
+            rx
+        };
+        rx.await.map_err(|_| "the Python kernel stopped".to_string())
+    }
+
+    /// Raises KeyboardInterrupt in the running cell.
+    pub fn interrupt(&self) {
+        let pid = self.inner.lock().unwrap().as_ref().map(|i| i.child.id());
+        if let Some(pid) = pid {
+            let _ = Command::new("kill").args(["-INT", &pid.to_string()]).status();
+        }
+    }
+
+    pub fn shutdown(&self) {
+        let Some(mut inner) = self.inner.lock().unwrap().take() else { return };
+        let _ = inner.send(&json!({ "type": "shutdown" }));
+        for _ in 0..20 {
+            match inner.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                Err(_) => break,
+            }
+        }
+        let _ = inner.child.kill();
+    }
+}
+
+impl Drop for Sidecar {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+impl Inner {
+    fn send(&mut self, msg: &Value) -> Result<(), String> {
+        serde_json::to_writer(&mut self.stdin, msg).map_err(|e| e.to_string())?;
+        self.stdin.write_all(b"\n").map_err(|e| e.to_string())?;
+        self.stdin.flush().map_err(|e| e.to_string())
+    }
+}
+
+fn handle(msg: Value, pending: &Pending, exec: &Arc<Mutex<Option<Exec>>>, on_output: &OnOutput) {
+    match msg.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+        "analysis" => {
+            if let Some(tx) = msg.get("id").and_then(|v| v.as_str()).and_then(|id| pending.lock().unwrap().remove(id)) {
+                let _ = tx.send(msg);
+            }
+        }
+        "status" if msg.get("state").and_then(|v| v.as_str()) != Some("running") => {
+            if let Some(ex) = exec.lock().unwrap().take() {
+                let _ = ex.done.send(PythonOutcome { outputs: ex.outputs, registered: ex.registered, error: None });
+            }
+        }
+        "stream" | "display" | "result" | "error" | "registered" => {
+            let mut guard = exec.lock().unwrap();
+            let Some(ex) = guard.as_mut() else { return };
+            match msg.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                "stream" => push_text(&mut ex.outputs, msg.get("text").and_then(|v| v.as_str()).unwrap_or("")),
+                "display" => push_bundle(&mut ex.outputs, msg.get("data").unwrap_or(&Value::Null)),
+                "result" => match msg.get("table") {
+                    Some(t) if !t.is_null() => ex.outputs.push(Output::Table {
+                        name: t.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        rows: t.get("rows").and_then(|v| v.as_u64()).unwrap_or(0),
+                        columns: serde_json::from_value(t.get("columns").cloned().unwrap_or(Value::Null)).unwrap_or_default(),
+                    }),
+                    _ => push_bundle(&mut ex.outputs, msg.get("data").unwrap_or(&Value::Null)),
+                },
+                "error" => ex.outputs.push(Output::Error {
+                    ename: msg.get("ename").and_then(|v| v.as_str()).unwrap_or("Error").to_string(),
+                    evalue: msg.get("evalue").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    traceback: serde_json::from_value(msg.get("traceback").cloned().unwrap_or(Value::Null)).unwrap_or_default(),
+                }),
+                _ => {
+                    ex.registered = serde_json::from_value(msg.get("names").cloned().unwrap_or(Value::Null)).unwrap_or_default();
+                }
+            }
+            drop(guard);
+            on_output();
+        }
+        "log" => eprintln!("[python] {}", msg.get("text").and_then(|v| v.as_str()).unwrap_or("")),
+        _ => {}
+    }
+}
+
+fn push_text(outputs: &mut Vec<Output>, text: &str) {
+    if let Some(Output::Text { text: last }) = outputs.last_mut() {
+        last.push_str(text);
+    } else if !text.is_empty() {
+        outputs.push(Output::Text { text: text.to_string() });
+    }
+}
+
+/// Picks the richest representation in a MIME bundle.
+fn push_bundle(outputs: &mut Vec<Output>, data: &Value) {
+    let get = |key: &str| data.get(key).filter(|v| !v.is_null());
+    let image = |mime: &str| get(mime).map(|v| Output::Image { mime: mime.to_string(), data: v.as_str().unwrap_or("").to_string() });
+    if let Some(out) = image("image/png").or_else(|| image("image/jpeg")) {
+        outputs.push(out);
+        return;
+    }
+    if let Some(v) = get("image/svg+xml") {
+        outputs.push(Output::Svg { svg: v.as_str().unwrap_or("").to_string() });
+        return;
+    }
+    for key in ["application/vnd.vegalite.v6+json", "application/vnd.vegalite.v5+json", "application/vnd.vegalite.v4+json"] {
+        if let Some(v) = get(key) {
+            outputs.push(Output::VegaLite { spec: v.clone() });
+            return;
+        }
+    }
+    if let Some(v) = get("application/vnd.plotly.v1+json") {
+        outputs.push(Output::Plotly { spec: v.clone() });
+        return;
+    }
+    if let Some(v) = get("text/html") {
+        outputs.push(Output::Html { html: v.as_str().unwrap_or("").to_string() });
+        return;
+    }
+    if let Some(v) = get("text/plain") {
+        push_text(outputs, v.as_str().unwrap_or(""));
+        return;
+    }
+    outputs.push(Output::Text { text: data.to_string() });
+}
+
+/// Finds the Python interpreter and the directory that holds `analyzer_kernel`.
+pub fn resolve_python() -> Option<(PathBuf, PathBuf)> {
+    let module_dir = std::env::var_os("ANALYZER_SIDECAR_DIR").map(PathBuf::from).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        exe.ancestors()
+            .skip(1)
+            .take(6)
+            .map(|dir| dir.join("sidecar"))
+            .find(|dir| dir.join("analyzer_kernel").is_dir())
+    })?;
+    if let Some(python) = std::env::var_os("ANALYZER_PYTHON") {
+        return Some((PathBuf::from(python), module_dir));
+    }
+    let venv = module_dir.join(".venv").join(if cfg!(windows) { "Scripts/python.exe" } else { "bin/python" });
+    venv.is_file().then_some((venv, module_dir))
+}
+
+pub fn python_version(python: &Path) -> Option<String> {
+    let out = Command::new(python).args(["-c", "import sys; print(sys.version.split()[0])"]).output().ok()?;
+    String::from_utf8(out.stdout).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}

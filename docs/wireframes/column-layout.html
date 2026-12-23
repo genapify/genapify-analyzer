@@ -1,0 +1,503 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Notebook layout wireframe</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<meta name="claude:search" content="Interactive wireframe of a four-column data notebook app: Sources, Notebook, Explorer and Assistant. Drag the handles to resize the columns, collapse the sidebars, switch Explorer views and run the sample cells. Low-fidelity structure sketch; the visual design comes later.">
+<style>
+/* Layout: a desktop app frame — top bar, four resizable columns, status bar. Neutral on purpose. */
+:root{
+  --bg:#f4f5f7;--surface:#fff;--surface-2:#eef0f3;--line:#d8dce1;--line-2:#b7bec7;
+  --fg:#1b2026;--fg-2:#56606b;--fg-3:#87919b;
+  --accent:#2c66d4;--accent-soft:#e4ecfa;--on-accent:#fff;
+  --ok:#2c8a57;--warn:#b8761a;--err:#c23b2e;
+  --sql:#6a4fb8;--py:#237a76;--md:#8a6a1c;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+  height:100%;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#15181c;--surface:#1c2025;--surface-2:#242a31;--line:#333b44;--line-2:#4a545f;
+  --fg:#e6e9ec;--fg-2:#a7b0ba;--fg-3:#77818c;
+  --accent:#7aa7f5;--accent-soft:#22304a;--on-accent:#0f1620;
+  --ok:#5cc08a;--warn:#e0a84a;--err:#ef7b6e;
+  --sql:#b09cf0;--py:#6cc9c3;--md:#d8b65a;
+  color-scheme:dark;
+}}
+:root[data-theme="dark"]{
+  --bg:#15181c;--surface:#1c2025;--surface-2:#242a31;--line:#333b44;--line-2:#4a545f;
+  --fg:#e6e9ec;--fg-2:#a7b0ba;--fg-3:#77818c;
+  --accent:#7aa7f5;--accent-soft:#22304a;--on-accent:#0f1620;
+  --ok:#5cc08a;--warn:#e0a84a;--err:#ef7b6e;
+  --sql:#b09cf0;--py:#6cc9c3;--md:#d8b65a;
+  color-scheme:dark;
+}
+*{box-sizing:border-box}
+body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:13px/1.45 var(--sans);
+  padding-block:16px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+button{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.sp{flex:1}
+.app{height:100%;display:flex;flex-direction:column;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--surface)}
+.narrow-note{display:none;margin:0 0 8px;color:var(--fg-2);font-size:12px}
+
+/* Top bar */
+.topbar{flex:0 0 44px;display:flex;align-items:center;gap:16px;padding:0 12px;border-bottom:1px solid var(--line);background:var(--surface-2)}
+.brand{font-weight:650;display:flex;align-items:center;gap:8px;white-space:nowrap}
+.mark{width:14px;height:14px;border-radius:3px;background:var(--accent)}
+.tag{font-size:11px;font-weight:500;color:var(--fg-2);border:1px solid var(--line-2);border-radius:10px;padding:1px 7px}
+.crumb{flex:1;min-width:0;color:var(--fg-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.actions{display:flex;gap:8px;align-items:center}
+.btn{background:var(--surface);border:1px solid var(--line-2);border-radius:6px;padding:4px 10px;cursor:pointer;white-space:nowrap}
+.btn:hover{border-color:var(--accent);color:var(--accent)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.btn:disabled{opacity:.5;cursor:default;color:inherit;border-color:var(--line-2)}
+
+/* Columns */
+.cols{flex:1;min-height:0;display:flex}
+.col{display:flex;min-width:0;overflow:hidden}
+.col.side{flex:0 0 auto}
+.col.mid{flex:1 1 0}
+.pane{flex:1;min-width:0;display:flex;flex-direction:column;overflow:hidden}
+.pane-body{flex:1;min-height:0;overflow:auto}
+.rail{display:none;flex-direction:column;align-items:center;gap:6px;padding:8px 0;width:36px;flex:none;background:var(--surface-2)}
+.col.collapsed .pane{display:none}
+.col.collapsed .rail{display:flex}
+.railbtn{width:26px;height:26px;border:1px solid var(--line-2);border-radius:5px;background:var(--surface);cursor:pointer;font-size:11px;font-weight:600;color:var(--fg-2)}
+.handle{flex:0 0 5px;position:relative;cursor:col-resize;background:var(--line);touch-action:none}
+.handle::after{content:"";position:absolute;inset:0 -4px}
+.handle:hover,.handle:focus-visible{background:var(--accent);outline:none}
+.colhead{flex:0 0 34px;display:flex;align-items:center;gap:8px;padding:0 10px;border-bottom:1px solid var(--line);font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--fg-2)}
+.iconbtn{width:22px;height:22px;border:0;border-radius:4px;background:none;cursor:pointer;color:var(--fg-2);font-size:14px;line-height:1}
+.iconbtn:hover{background:var(--surface-2);color:var(--accent)}
+
+/* Sources */
+.sec{margin:10px 0 0}
+.sec h3{margin:0 0 4px;padding:0 10px;font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--fg-3)}
+.row{display:flex;align-items:center;gap:6px;width:100%;padding:4px 10px;border:0;background:none;text-align:left;cursor:pointer}
+.row:hover{background:var(--surface-2)}
+.row.active,.row.on{background:var(--accent-soft)}
+.bars text{fill:var(--fg-2);font-size:10px}
+.bars rect{fill:var(--accent)}
+.row .meta{margin-left:auto;color:var(--fg-3);font-size:11px;white-space:nowrap}
+.row .dot{width:7px;height:7px}
+
+/* Cells */
+.nb{padding:10px}
+.nbhead{display:flex;align-items:center;gap:6px;margin-bottom:10px;color:var(--fg-2);font-size:12px}
+.cell{border:1px solid var(--line);border-radius:6px;margin-bottom:10px;background:var(--surface)}
+.cell.sel{border-color:var(--accent)}
+.cellhead{display:flex;align-items:center;gap:8px;padding:5px 8px;border-bottom:1px solid var(--line);border-radius:6px 6px 0 0;background:var(--surface-2)}
+.kind{font-size:10px;font-weight:700;letter-spacing:.05em;padding:3px 5px;border-radius:3px;color:var(--surface);background:var(--fg-2)}
+.kind.sql{background:var(--sql)}.kind.py{background:var(--py)}.kind.md{background:var(--md)}
+.name{font:12px var(--mono);color:var(--fg-2)}
+.st{display:flex;align-items:center;gap:5px;font-size:11px;color:var(--fg-3)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--line-2);flex:none}
+.ok .dot{background:var(--ok)}
+.stale .dot{background:transparent;border:2px solid var(--warn)}
+.run .dot{background:var(--accent);animation:pulse .7s infinite alternate}
+@keyframes pulse{to{opacity:.25}}
+@media (prefers-reduced-motion:reduce){.run .dot{animation:none}}
+.code{margin:0;padding:8px 10px;font:12px/1.5 var(--mono);white-space:pre;overflow-x:auto}
+.out{border-top:1px solid var(--line);padding:8px 10px}
+.out.dim{opacity:.55}
+.foot{display:flex;align-items:center;gap:8px;margin-top:6px;color:var(--fg-3);font-size:11px}
+.link{font-size:11px;color:var(--accent);background:none;border:0;padding:0;cursor:pointer}
+.link:hover{text-decoration:underline}
+.link.on{font-weight:600}
+.mdbody{padding:8px 10px}
+.mdbody h2{margin:0 0 4px;font-size:16px}
+.mdbody p{margin:0;color:var(--fg-2)}
+
+/* Tables */
+.tw{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:12px;font-family:inherit}
+th,td{padding:4px 8px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+th{font-size:11px;font-weight:600;color:var(--fg-2)}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+
+/* Explorer */
+.seg{display:flex;border:1px solid var(--line-2);border-radius:6px;overflow:hidden}
+.seg button{border:0;background:var(--surface);color:var(--fg-2);padding:3px 10px;font-size:12px;letter-spacing:0;text-transform:none;font-weight:500;cursor:pointer}
+.seg button.active{background:var(--accent-soft);color:var(--accent)}
+.tabs{display:flex;gap:2px;padding:6px 8px 0;border-bottom:1px solid var(--line)}
+.tab{padding:4px 10px;border:1px solid transparent;border-bottom:0;border-radius:6px 6px 0 0;background:none;color:var(--fg-2);font:12px var(--mono);cursor:pointer}
+.tab.active{margin-bottom:-1px;background:var(--surface);border-color:var(--line);color:var(--fg)}
+#expbody{padding:10px}
+.chartbox svg{max-width:100%;height:auto}
+.empty{margin:30px 0;text-align:center;color:var(--fg-3)}
+.pcard{border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin-bottom:8px}
+.phead{display:flex;align-items:center;gap:8px;margin-bottom:4px}
+.ptype{font-size:10px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--fg-3);border:1px solid var(--line-2);border-radius:3px;padding:1px 5px}
+.pstat{color:var(--fg-2);font-size:12px}
+
+/* Assistant */
+.chat{padding:10px}
+.hint{margin:0 0 10px;font-size:11px;color:var(--fg-3)}
+.msg{max-width:92%;padding:8px 10px;border-radius:8px;margin:0 0 8px;overflow-wrap:anywhere}
+.msg.user{margin-left:auto;background:var(--accent-soft)}
+.msg.bot{background:var(--surface-2)}
+.msg code{font:12px var(--mono)}
+.proposed{margin-top:6px;padding:6px 8px;border:1px dashed var(--line-2);border-radius:6px;font-size:11px;color:var(--fg-3)}
+.composer{display:flex;gap:6px;padding:8px;border-top:1px solid var(--line)}
+.composer textarea{flex:1;min-width:0;resize:none;padding:6px 8px;border:1px solid var(--line-2);border-radius:6px;background:var(--surface);color:var(--fg);font:inherit}
+
+/* Status bar */
+.status{flex:0 0 28px;display:flex;align-items:center;gap:14px;padding:0 12px;border-top:1px solid var(--line);background:var(--surface-2);font-size:11px;color:var(--fg-2);white-space:nowrap;overflow:hidden}
+
+/* Phone and narrow windows: the four columns stack. */
+@media (max-width:1100px){
+  :root{height:auto}
+  body{height:auto}
+  .narrow-note{display:block}
+  .app{height:auto}
+  .topbar{flex:none;flex-wrap:wrap;height:auto;padding:8px 12px}
+  .crumb{display:none}
+  .cols{flex-direction:column}
+  .col,.col.side,.col.mid{width:auto!important;flex:none!important}
+  .col.collapsed .pane{display:flex}
+  .handle,.rail,.iconbtn{display:none}
+  .pane-body{overflow:visible}
+  .status{flex:none;flex-wrap:wrap;height:auto;padding:6px 12px;white-space:normal}
+}
+</style>
+</head>
+<body>
+
+<p class="narrow-note">This is a desktop layout. On a narrow window the four columns stack.</p>
+<div class="app">
+  <header class="topbar">
+    <div class="brand"><span class="mark"></span>Analyzer <span class="tag">wireframe</span></div>
+    <div class="crumb">sales-analysis / 01-sales-analysis</div>
+    <div class="actions">
+      <button class="btn" id="runAll" type="button">Run all</button>
+      <button class="btn primary" id="runStale" type="button">Run stale (2)</button>
+      <button class="btn" id="reset" type="button">Reset layout</button>
+    </div>
+  </header>
+
+  <main class="cols" id="cols">
+    <aside class="col side" id="col1" aria-label="Sources">
+      <div class="rail">
+        <button class="railbtn" type="button" data-expand="l" aria-label="Expand Sources">»</button>
+        <span class="railbtn">N</span><span class="railbtn">D</span><span class="railbtn">C</span><span class="railbtn">O</span>
+      </div>
+      <div class="pane">
+        <div class="colhead">Sources<span class="sp"></span><button class="iconbtn" type="button" data-collapse="l" aria-label="Collapse Sources">«</button></div>
+        <div class="pane-body">
+          <div class="sec"><h3>Notebooks</h3>
+            <button class="row active" type="button">01-sales-analysis</button>
+            <button class="row" type="button">02-churn-cohorts</button>
+            <button class="row" type="button">03-forecast</button>
+          </div>
+          <div class="sec"><h3>Data files</h3>
+            <button class="row" type="button">sales.parquet<span class="meta">1.2M rows</span></button>
+            <button class="row" type="button">customers.csv<span class="meta">48K rows</span></button>
+            <button class="row" type="button">targets.xlsx</button>
+          </div>
+          <div class="sec"><h3>Connections</h3>
+            <button class="row" type="button">analytics-prod<span class="meta">Postgres</span></button>
+          </div>
+          <div class="sec"><h3>Catalog</h3>
+            <button class="row" type="button" data-pin="sales_2026">sales_2026<span class="meta">view</span></button>
+            <button class="row" type="button" data-pin="top_regions">top_regions<span class="meta">view</span></button>
+            <button class="row" type="button">customers<span class="meta">table</span></button>
+            <button class="row" type="button">orders<span class="meta">table</span></button>
+          </div>
+          <div class="sec"><h3>Outline</h3>
+            <button class="row" type="button" data-goto="c1"><i class="dot" style="background:var(--ok)"></i>1 · SQL · sales_2026</button>
+            <button class="row" type="button" data-goto="c2"><i class="dot" style="background:var(--ok)"></i>2 · SQL · top_regions</button>
+            <button class="row" type="button" data-goto="c3"><i class="dot" style="border:2px solid var(--warn)"></i>3 · Python · top</button>
+            <button class="row" type="button" data-goto="c4"><i class="dot" style="border:2px solid var(--warn)"></i>4 · Python · chart</button>
+            <button class="row" type="button" data-goto="c5">5 · Markdown · Findings</button>
+          </div>
+        </div>
+      </div>
+    </aside>
+    <div class="handle" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Resize Sources and Notebook"></div>
+
+    <section class="col mid" id="col2" aria-label="Notebook">
+      <div class="pane">
+        <div class="colhead">Notebook<span class="sp"></span><span id="cellcount" style="letter-spacing:0;text-transform:none;font-weight:500">5 cells · 2 stale</span></div>
+        <div class="pane-body nb" id="nb">
+          <div class="nbhead">Add
+            <button class="btn" type="button" data-add="sql">SQL</button>
+            <button class="btn" type="button" data-add="py">Python</button>
+            <button class="btn" type="button" data-add="md">Markdown</button>
+          </div>
+          <article class="cell ok" id="c1">
+            <div class="cellhead"><span class="kind sql">SQL</span><span class="name">sales_2026</span><span class="st"><i class="dot"></i><span class="txt">ok · 38 ms</span></span><span class="sp"></span><button class="link" type="button" data-pin="sales_2026">Explore</button></div>
+            <pre class="code">SELECT * FROM read_parquet('data/sales.parquet')
+WHERE order_date >= DATE '2026-01-01'</pre>
+            <div class="out"><div id="o1"></div><div class="foot">126,149 rows · 5 columns</div></div>
+          </article>
+          <article class="cell ok" id="c2">
+            <div class="cellhead"><span class="kind sql">SQL</span><span class="name">top_regions</span><span class="st"><i class="dot"></i><span class="txt">ok · 12 ms</span></span><span class="sp"></span><button class="link" type="button" data-pin="top_regions">Explore</button></div>
+            <pre class="code">SELECT region, round(sum(amount)) AS revenue
+FROM sales_2026 GROUP BY 1 ORDER BY 2 DESC</pre>
+            <div class="out"><div class="chartbox" id="o2"></div><div class="foot">6 rows · 3 columns</div></div>
+          </article>
+          <article class="cell stale" id="c3">
+            <div class="cellhead"><span class="kind py">PY</span><span class="name">top</span><span class="st"><i class="dot"></i><span class="txt">stale · edited since last run</span></span></div>
+            <pre class="code">import polars as pl
+top = sql("SELECT * FROM top_regions")
+top.head(10)</pre>
+            <div class="out dim"><div id="o3"></div><div class="foot">3 of 6 rows · 4 columns</div></div>
+          </article>
+          <article class="cell stale" id="c4">
+            <div class="cellhead"><span class="kind py">PY</span><span class="name">chart</span><span class="st"><i class="dot"></i><span class="txt">stale · depends on cell 3</span></span></div>
+            <pre class="code">import altair as alt
+alt.Chart(top).mark_bar().encode(x="region", y="revenue")</pre>
+            <div class="out dim"><div class="chartbox" id="o4"></div></div>
+          </article>
+          <article class="cell" id="c5">
+            <div class="cellhead"><span class="kind md">MD</span><span class="name">Findings</span></div>
+            <div class="mdbody"><h2>Findings</h2><p>North leads revenue by 31%. Returns are concentrated in three regions.</p></div>
+          </article>
+        </div>
+      </div>
+    </section>
+    <div class="handle" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Resize Notebook and Explorer"></div>
+
+    <section class="col mid" id="col3" aria-label="Explorer">
+      <div class="pane">
+        <div class="colhead">Explorer<span class="sp"></span>
+          <div class="seg" id="views" role="group" aria-label="View">
+            <button type="button" data-view="table" class="active">Table</button>
+            <button type="button" data-view="chart">Chart</button>
+            <button type="button" data-view="profile">Profile</button>
+          </div>
+        </div>
+        <div class="tabs" id="tabs" role="tablist" aria-label="Pinned results"></div>
+        <div class="pane-body" id="expbody"></div>
+      </div>
+    </section>
+    <div class="handle" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Resize Explorer and Assistant"></div>
+
+    <aside class="col side" id="col4" aria-label="Assistant">
+      <div class="rail">
+        <button class="railbtn" type="button" data-expand="r" aria-label="Expand Assistant">«</button>
+        <span class="railbtn">A</span>
+      </div>
+      <div class="pane">
+        <div class="colhead">Assistant <span class="tag">mock</span><span class="sp"></span><button class="iconbtn" type="button" data-collapse="r" aria-label="Collapse Assistant">»</button></div>
+        <div class="pane-body chat" id="chat">
+          <p class="hint">Mock conversation. No model is connected.</p>
+          <div class="msg user">Which region grew fastest in Q4?</div>
+          <div class="msg bot">I'd compare Q4 revenue with Q3 by region. That needs one new SQL cell on <code>sales_2026</code>.<div class="proposed">Proposed cell · agents arrive later</div></div>
+        </div>
+        <form class="composer" id="composer">
+          <textarea id="prompt" rows="2" placeholder="Ask about the notebook" aria-label="Message"></textarea>
+          <button class="btn primary" type="submit">Send</button>
+        </form>
+      </div>
+    </aside>
+  </main>
+
+  <footer class="status"><span>Python: idle</span><span>DuckDB: ready</span><span id="sizes"></span><span class="sp"></span><span>Structure sketch. Visual design comes later.</span></footer>
+</div>
+<script>
+(function(){
+  'use strict';
+  var $=function(s){return document.querySelector(s)},$$=function(s){return Array.prototype.slice.call(document.querySelectorAll(s))};
+
+  /* ---- Layout: sizes in px for the sidebars, a share for the two middle columns ---- */
+  var KEY='analyzer-wireframe-layout-v1';
+  var DEF={L:232,R:300,S:.56,lc:false,rc:false};
+  var MIN={L:180,MAXL:420,R:240,MAXR:480,M2:360,M3:300},RAIL=36,STEP=16,HW=5;
+  var st={};
+  Object.keys(DEF).forEach(function(k){st[k]=DEF[k]});
+  try{var saved=JSON.parse(localStorage.getItem(KEY)||'null');if(saved)Object.keys(DEF).forEach(function(k){if(typeof saved[k]===typeof DEF[k])st[k]=saved[k]})}catch(e){}
+  var cols=$('#cols'),c1=$('#col1'),c2=$('#col2'),c3=$('#col3'),c4=$('#col4'),hs=$$('.handle');
+
+  function save(){try{localStorage.setItem(KEY,JSON.stringify(st))}catch(e){}}
+  function px(el){return Math.round(el.getBoundingClientRect().width)}
+  function apply(){
+    c1.style.width=(st.lc?RAIL:st.L)+'px';c4.style.width=(st.rc?RAIL:st.R)+'px';
+    c1.classList.toggle('collapsed',st.lc);c4.classList.toggle('collapsed',st.rc);
+    var free=cols.clientWidth-(st.lc?RAIL:st.L)-(st.rc?RAIL:st.R)-hs.length*HW;
+    var lo=MIN.M2/(free||1),hi=1-MIN.M3/(free||1),s=st.S;
+    if(lo<hi){s=Math.min(hi,Math.max(lo,s));st.S=s}
+    c2.style.flexGrow=s;c3.style.flexGrow=1-s;
+    hs[0].setAttribute('aria-valuenow',st.lc?0:Math.round(st.L));
+    hs[1].setAttribute('aria-valuenow',Math.round(s*100));
+    hs[2].setAttribute('aria-valuenow',st.rc?0:Math.round(st.R));
+    $('#sizes').textContent='Sources '+px(c1)+' · Notebook '+px(c2)+' · Explorer '+px(c3)+' · Assistant '+px(c4)+' px';
+  }
+
+  hs.forEach(function(h,i){
+    var start=null;
+    h.addEventListener('pointerdown',function(e){
+      start={x:e.clientX,L:st.L,R:st.R,w2:c2.getBoundingClientRect().width,w3:c3.getBoundingClientRect().width};
+      h.setPointerCapture(e.pointerId);e.preventDefault();
+    });
+    h.addEventListener('pointermove',function(e){
+      if(!start)return;
+      var dx=e.clientX-start.x;
+      if(i===0){
+        if(st.lc){if(dx>24){st.lc=false;st.L=MIN.L}}
+        else if(dx<60-start.L)st.lc=true;
+        else st.L=Math.min(MIN.MAXL,Math.max(MIN.L,start.L+dx));
+      }else if(i===2){
+        if(st.rc){if(dx<-24){st.rc=false;st.R=MIN.R}}
+        else if(-dx<60-start.R)st.rc=true;
+        else st.R=Math.min(MIN.MAXR,Math.max(MIN.R,start.R-dx));
+      }else st.S=Math.min(1,Math.max(0,(start.w2+dx)/(start.w2+start.w3)));
+      apply();
+    });
+    function end(){if(start){start=null;save()}}
+    h.addEventListener('pointerup',end);h.addEventListener('pointercancel',end);
+    h.addEventListener('dblclick',function(){
+      if(i===0){st.L=DEF.L;st.lc=false}else if(i===2){st.R=DEF.R;st.rc=false}else st.S=DEF.S;
+      apply();save();
+    });
+    h.addEventListener('keydown',function(e){
+      var d=e.key==='ArrowLeft'?-STEP:e.key==='ArrowRight'?STEP:0;if(!d)return;e.preventDefault();
+      if(i===0){st.lc=false;st.L=Math.min(MIN.MAXL,Math.max(MIN.L,st.L+d))}
+      else if(i===2){st.rc=false;st.R=Math.min(MIN.MAXR,Math.max(MIN.R,st.R-d))}
+      else st.S=Math.min(1,Math.max(0,st.S+d/(c2.getBoundingClientRect().width+c3.getBoundingClientRect().width)));
+      apply();save();
+    });
+  });
+  $$('[data-collapse]').forEach(function(b){b.addEventListener('click',function(){if(b.dataset.collapse==='l')st.lc=true;else st.rc=true;apply();save()})});
+  $$('[data-expand]').forEach(function(b){b.addEventListener('click',function(){if(b.dataset.expand==='l')st.lc=false;else st.rc=false;apply();save()})});
+  $('#reset').addEventListener('click',function(){Object.keys(DEF).forEach(function(k){st[k]=DEF[k]});apply();save()});
+  window.addEventListener('resize',apply);
+
+  /* ---- Sample data ---- */
+  var fmtM=function(v){return (v/1e6).toFixed(1)+'M'};
+  var DATA={
+    top_regions:{
+      total:6,
+      cols:[['region','text'],['revenue','number'],['orders','number'],['share','percent']],
+      rows:[['North',4812300,38214,31],['West',3590120,29870,23],['East',2744900,22415,18],['South',2310450,19002,15],['Central',1402880,11530,9],['Other',612340,5118,4]],
+      chart:{labels:['North','West','East','South','Central','Other'],values:[4812300,3590120,2744900,2310450,1402880,612340],fmt:fmtM,note:'Revenue by region, 2026 · from cell 2'},
+      prof:[['region','text','6 distinct','0 nulls','most common: North (31%)'],
+        ['revenue','number','6 distinct','0 nulls','min 612,340 · max 4,812,300 · mean 2,578,832'],
+        ['orders','number','6 distinct','0 nulls','min 5,118 · max 38,214 · mean 21,025'],
+        ['share','percent','6 distinct','0 nulls','min 4% · max 31% · mean 16.7%']]
+    },
+    sales_2026:{
+      total:126149,
+      cols:[['order_id','number'],['order_date','date'],['region','text'],['amount','money'],['product','text']],
+      rows:[[104822,'2026-01-02','North',1240,'Widget A'],[104823,'2026-01-02','West',860.5,'Widget B'],[104824,'2026-01-03','North',2015.75,'Widget C'],[104825,'2026-01-03','East',432.1,'Widget A'],[104826,'2026-01-04','South',1875,'Widget B'],[104827,'2026-01-04','Central',990.25,'Widget D']],
+      chart:{labels:['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'],values:[1180000,1210000,1290000,1260000,1320000,1340000,1280000,1310000,1350000,1390000,1260000,1282990],fmt:fmtM,note:'Revenue by month, 2026 · 126,149 orders'},
+      prof:[['order_id','number','126,149 distinct','0 nulls','min 104,822 · max 230,970'],
+        ['order_date','date','346 distinct','0 nulls','2026-01-01 → 2026-12-22'],
+        ['region','text','6 distinct','0 nulls','most common: North (31%)'],
+        ['amount','money','41,208 distinct','0 nulls','min 12.50 · max 9,840.00 · mean 122.66'],
+        ['product','text','14 distinct','312 nulls','most common: Widget A (22%)']]
+    }
+  };
+
+  function fmtNum(t,v){
+    if(t==='percent')return v+'%';
+    if(t==='money')return v.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
+    return v.toLocaleString('en-US');
+  }
+  function table(d,n){
+    var h='<div class="tw"><table><thead><tr>';
+    d.cols.forEach(function(c){h+='<th class="'+(c[1]==='text'||c[1]==='date'?'':'num')+'">'+c[0]+'</th>'});
+    h+='</tr></thead><tbody>';
+    d.rows.slice(0,n||d.rows.length).forEach(function(r){
+      h+='<tr>';
+      r.forEach(function(v,i){var t=d.cols[i][1];h+='<td class="'+(t==='text'||t==='date'?'':'num')+'">'+(typeof v==='number'?fmtNum(t,v):v)+'</td>'});
+      h+='</tr>';
+    });
+    return h+'</tbody></table></div>';
+  }
+  function bars(labels,values,fmt,w,rowH){
+    var max=Math.max.apply(null,values),lw=52,bw=w-lw-46,h=values.length*rowH+4;
+    var s='<svg class="bars" viewBox="0 0 '+w+' '+h+'" width="'+w+'" height="'+h+'" role="img" aria-label="Bar chart">';
+    values.forEach(function(v,i){
+      var y=i*rowH+2,b=Math.max(2,v/max*bw),ty=y+rowH/2+3.5;
+      s+='<text x="'+(lw-6)+'" y="'+ty+'" text-anchor="end">'+labels[i]+'</text>'+
+         '<rect x="'+lw+'" y="'+(y+2)+'" width="'+b.toFixed(1)+'" height="'+(rowH-6)+'" rx="2"/>'+
+         '<text x="'+(lw+b+5).toFixed(1)+'" y="'+ty+'">'+fmt(v)+'</text>';
+    });
+    return s+'</svg>';
+  }
+  function prof(d){
+    return d.prof.map(function(p){
+      return '<div class="pcard"><div class="phead"><span class="name">'+p[0]+'</span><span class="ptype">'+p[1]+'</span></div>'+
+        '<div class="pstat">'+p[2]+'</div><div class="pstat">'+p[3]+'</div><div class="pstat">'+p[4]+'</div></div>';
+    }).join('');
+  }
+
+  /* ---- Explorer ---- */
+  var pinned=['top_regions','sales_2026'],active='top_regions',view='table';
+  function renderExp(){
+    var tabs=$('#tabs');tabs.textContent='';
+    pinned.forEach(function(id){
+      var b=document.createElement('button');b.type='button';
+      b.className='tab'+(id===active?' active':'');b.setAttribute('role','tab');b.setAttribute('aria-selected',id===active);
+      b.textContent=id;b.addEventListener('click',function(){active=id;renderExp()});
+      tabs.appendChild(b);
+    });
+    $$('#views button').forEach(function(b){var on=b.dataset.view===view;b.classList.toggle('active',on);b.setAttribute('aria-pressed',on)});
+    var d=DATA[active],body=$('#expbody');
+    if(view==='table')body.innerHTML=table(d)+'<div class="foot">'+d.rows.length+' of '+d.total.toLocaleString('en-US')+' rows · '+d.cols.length+' columns</div>';
+    else if(view==='chart')body.innerHTML='<div class="chartbox">'+bars(d.chart.labels,d.chart.values,d.chart.fmt,300,24)+'</div><div class="foot">'+d.chart.note+'</div>';
+    else body.innerHTML=prof(d);
+    $$('[data-pin]').forEach(function(b){b.classList.toggle('on',b.dataset.pin===active)});
+  }
+  function pin(id){if(pinned.indexOf(id)<0)pinned.push(id);active=id;view='table';renderExp()}
+  $$('[data-pin]').forEach(function(b){b.addEventListener('click',function(){pin(b.dataset.pin)})});
+  $$('#views button').forEach(function(b){b.addEventListener('click',function(){view=b.dataset.view;renderExp()})});
+
+  /* ---- Cells: a simulated reactive run ---- */
+  function setState(el,cls,txt){
+    el.classList.remove('ok','stale','run');el.classList.add(cls);
+    var t=el.querySelector('.st .txt');if(t)t.textContent=txt;
+    var o=el.querySelector('.out');if(o)o.classList.toggle('dim',cls==='stale');
+  }
+  function refresh(){
+    var n=$$('.cell.stale').length;
+    $('#runStale').textContent='Run stale ('+n+')';$('#runStale').disabled=!n;
+    $('#cellcount').textContent=$$('#nb .cell').length+' cells · '+n+' stale';
+  }
+  function run(els){
+    els.forEach(function(el,i){
+      if(!el.querySelector('.st'))return;
+      setTimeout(function(){setState(el,'run','running')},i*300);
+      setTimeout(function(){setState(el,'ok','ok');refresh()},i*300+650);
+    });
+  }
+  $('#runStale').addEventListener('click',function(){run($$('.cell.stale'))});
+  $('#runAll').addEventListener('click',function(){run($$('#nb .cell'))});
+  $$('[data-add]').forEach(function(b){b.addEventListener('click',function(){
+    var k=b.dataset.add,el=document.createElement('article');el.className='cell';
+    var label={sql:'SQL',py:'PY',md:'MD'}[k],code={sql:'SELECT 1',py:'# your code',md:'## New section'}[k];
+    el.innerHTML='<div class="cellhead"><span class="kind '+k+'">'+label+'</span><span class="name">untitled</span>'+
+      (k==='md'?'':'<span class="st"><i class="dot"></i><span class="txt">not run</span></span>')+'</div><pre class="code">'+code+'</pre>';
+    $('#nb').appendChild(el);el.scrollIntoView({block:'nearest'});refresh();
+  })});
+  $$('[data-goto]').forEach(function(b){b.addEventListener('click',function(){
+    var el=document.getElementById(b.dataset.goto);if(!el)return;
+    $$('.cell.sel').forEach(function(c){c.classList.remove('sel')});
+    el.classList.add('sel');el.scrollIntoView({block:'nearest'});
+  })});
+
+  /* ---- Assistant: a mock that echoes ---- */
+  $('#composer').addEventListener('submit',function(e){
+    e.preventDefault();
+    var ta=$('#prompt'),v=ta.value.trim();if(!v)return;
+    var chat=$('#chat'),u=document.createElement('div'),m=document.createElement('div');
+    u.className='msg user';u.textContent=v;chat.appendChild(u);ta.value='';
+    m.className='msg bot';m.textContent='Mock reply. This panel is UI only in v1, so nothing was sent to a model.';
+    chat.appendChild(m);m.scrollIntoView({block:'nearest'});
+  });
+  $('#prompt').addEventListener('keydown',function(e){if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('#composer').requestSubmit()}});
+
+  /* ---- Start ---- */
+  $('#o1').innerHTML=table(DATA.sales_2026,3);
+  $('#o2').innerHTML=bars(DATA.top_regions.chart.labels,DATA.top_regions.chart.values,fmtM,230,16);
+  $('#o3').innerHTML=table(DATA.top_regions,3);
+  $('#o4').innerHTML=bars(DATA.top_regions.chart.labels,DATA.top_regions.chart.values,fmtM,230,16);
+  renderExp();refresh();apply();
+})();
+</script>
+</body>
+</html>

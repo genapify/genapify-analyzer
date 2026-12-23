@@ -1,0 +1,152 @@
+// Mirrors the types the Rust backend serialises. See src-tauri/src/notebook.rs and engine.rs.
+
+export type CellKind = 'sql' | 'python' | 'markdown' | 'chart';
+export type CellState = 'never' | 'stale' | 'queued' | 'running' | 'ok' | 'error' | 'blocked';
+
+export interface ColumnInfo {
+  name: string;
+  type: string;
+}
+
+export type Output =
+  | { type: 'table'; name: string; rows: number; columns: ColumnInfo[] }
+  | { type: 'text'; text: string }
+  | { type: 'html'; html: string }
+  | { type: 'image'; mime: string; data: string }
+  | { type: 'svg'; svg: string }
+  | { type: 'vega_lite'; spec: unknown }
+  | { type: 'plotly'; spec: unknown }
+  | { type: 'error'; ename: string; evalue: string; traceback: string[] };
+
+export type ChartMark = 'bar' | 'line' | 'point' | 'area';
+export type Aggregate = 'none' | 'sum' | 'avg' | 'count' | 'median' | 'min' | 'max';
+export type TimeUnit = 'none' | 'day' | 'week' | 'month' | 'quarter' | 'year';
+
+export interface ChartSpec {
+  source: string;
+  mark: ChartMark;
+  x: string;
+  y: string | null;
+  color: string | null;
+  aggregate: Aggregate;
+  time_unit: TimeUnit | null;
+  title: string | null;
+}
+
+export interface Cell {
+  id: string;
+  kind: CellKind;
+  name: string;
+  source: string;
+  chart: ChartSpec | null;
+  state: CellState;
+  reason: string | null;
+  problem: string | null;
+  error: string | null;
+  outputs: Output[];
+  duration_ms: number | null;
+}
+
+export interface NotebookTab {
+  path: string | null;
+  name: string;
+  dirty: boolean;
+}
+
+export interface NotebookView {
+  path: string | null;
+  name: string;
+  dirty: boolean;
+  seq: number;
+  cells: Cell[];
+  edges: [string, string][];
+  stale: number;
+  running: boolean;
+  tabs: NotebookTab[];
+  active: number;
+}
+
+export interface ProjectFile {
+  name: string;
+  path: string;
+  size: number;
+}
+
+export interface Project {
+  path: string;
+  name: string;
+  notebooks: string[];
+  files: ProjectFile[];
+}
+
+export interface PythonInfo {
+  available: boolean;
+  version: string | null;
+  path: string | null;
+  error: string | null;
+}
+
+export interface AppInfo {
+  version: string;
+  python: PythonInfo;
+  project: Project | null;
+  notebook: NotebookView;
+}
+
+export interface CatalogItem {
+  name: string;
+  kind: string;
+  rows: number | null;
+}
+
+export interface TableInfo {
+  name: string;
+  rows: number;
+  columns: ColumnInfo[];
+}
+
+export type FilterOp = 'eq' | 'neq' | 'contains' | 'gt' | 'gte' | 'lt' | 'lte' | 'is_null' | 'not_null';
+
+export interface Filter {
+  column: string;
+  op: FilterOp;
+  value?: string;
+}
+
+export interface TableQuery {
+  name: string;
+  offset: number;
+  limit: number;
+  sort?: { column: string; desc: boolean } | null;
+  filters?: Filter[];
+}
+
+export interface ColumnProfile {
+  name: string;
+  data_type: string;
+  distinct: number;
+  nulls: number;
+  min: string | null;
+  max: string | null;
+  avg: string | null;
+  bins: number[];
+  top: [string, number][];
+}
+
+export const KIND_LABEL: Record<CellKind, string> = {
+  sql: 'sql',
+  python: 'python',
+  markdown: 'markdown',
+  chart: 'chart',
+};
+
+export const emptyChart = (source = ''): ChartSpec => ({
+  source,
+  mark: 'bar',
+  x: '',
+  y: null,
+  color: null,
+  aggregate: 'none',
+  time_unit: null,
+  title: null,
+});

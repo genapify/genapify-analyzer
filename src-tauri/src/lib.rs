@@ -1,0 +1,122 @@
+//! Analyzer: a notebook app for data analysis.
+
+pub mod commands;
+pub mod data;
+pub mod engine;
+pub mod notebook;
+pub mod project;
+pub mod runner;
+pub mod session;
+pub mod sidecar;
+pub mod sql;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use tauri::{Emitter, Manager};
+
+use crate::session::{AppState, Workspace};
+use crate::sidecar::PythonInfo;
+
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let engine = Arc::new(engine::Engine::new()?);
+
+            // The kernel reaches the engine over a loopback socket that only this app knows.
+            let listener = tauri::async_runtime::block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+            let data_addr = listener.local_addr()?.to_string();
+            tauri::async_runtime::spawn(data::serve(engine.clone(), listener));
+
+            let handle = app.handle().clone();
+            let state = Arc::new(AppState {
+                engine: engine.clone(),
+                ws: Mutex::new(Workspace::default()),
+                sidecar: OnceLock::new(),
+                python: Mutex::new(PythonInfo::default()),
+                notify: Box::new(move |view| {
+                    let _ = handle.emit("notebook://updated", view);
+                }),
+                data_addr: data_addr.clone(),
+            });
+            let sidecar = sidecar::Sidecar::new({
+                let state = state.clone();
+                move || state.emit()
+            });
+            let _ = state.sidecar.set(sidecar.clone());
+
+            let info = match sidecar::resolve_python() {
+                Some((python, module_dir)) => match sidecar.start(&python, &module_dir, &data_addr) {
+                    Ok(()) => PythonInfo {
+                        available: true,
+                        version: sidecar::python_version(&python),
+                        path: Some(python.to_string_lossy().to_string()),
+                        error: None,
+                    },
+                    Err(err) => PythonInfo { path: Some(python.to_string_lossy().to_string()), error: Some(err), ..Default::default() },
+                },
+                None => PythonInfo {
+                    error: Some("Python runtime not found. Set ANALYZER_PYTHON, or create sidecar/.venv.".to_string()),
+                    ..Default::default()
+                },
+            };
+            *state.python.lock().unwrap() = info;
+
+            let dir = initial_project(app, &engine);
+            if let Err(err) = commands::open_project(&state, &dir) {
+                eprintln!("could not open {}: {err}", dir.display());
+            }
+
+            app.manage(state.clone());
+            tauri::async_runtime::spawn(commands::analyze_python(state));
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::app_info,
+            commands::project_open,
+            commands::notebook_open,
+            commands::notebook_create,
+            commands::notebook_save,
+            commands::notebook_activate,
+            commands::notebook_close,
+            commands::cell_add,
+            commands::cell_delete,
+            commands::cell_move,
+            commands::cell_set_source,
+            commands::cell_set_name,
+            commands::cell_set_chart,
+            commands::cell_run,
+            commands::run_stale,
+            commands::run_all,
+            commands::run_stop,
+            commands::kernel_restart,
+            commands::table_fetch,
+            commands::table_count,
+            commands::chart_data,
+            commands::table_info,
+            commands::table_profile,
+            commands::catalog,
+            commands::dev_report,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
+
+/// The last project that was opened, or a sample project on first launch.
+fn initial_project(app: &tauri::App, engine: &engine::Engine) -> PathBuf {
+    let data = app.path().app_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("analyzer"));
+    let settings = data.join("settings.json");
+    if let Ok(text) = std::fs::read_to_string(&settings) {
+        if let Some(dir) = serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v["project"].as_str().map(PathBuf::from)) {
+            if dir.is_dir() {
+                return dir;
+            }
+        }
+    }
+    let sample = data.join("sample-project");
+    if let Err(err) = project::create_sample(&sample, engine) {
+        eprintln!("could not create the sample project: {err}");
+    }
+    sample
+}

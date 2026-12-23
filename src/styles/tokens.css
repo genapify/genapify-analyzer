@@ -1,0 +1,148 @@
+/*
+ * Design tokens. The plan, in short:
+ *   Colour  warm stone neutrals (page, panel, chrome); one deep green accent; state colours only for exceptions;
+ *           tints for SQL and Python; an 8-slot chart palette, green first, validated for colour-blind separation.
+ *   Type    IBM Plex Sans for the interface, IBM Plex Mono for code and identifiers, Source Serif 4 for prose.
+ *   Layout  the notebook is the page; the other columns are the desk.
+ * Density is a second axis: the same tokens grow by one step in "comfortable".
+ */
+:root {
+  --page: #fcfbf8;
+  --panel: #f4f2ec;
+  --chrome: #ece9e2;
+  --hover: #eae7df;
+  --line: #e1ddd4;
+  --line-2: #ccc6ba;
+  --ink: #1f1d19;
+  --ink-2: #57524a;
+  --ink-3: #6e685d;
+  --accent: #1e6b4b;
+  --accent-2: #18583d;
+  --accent-soft: #e1ede6;
+  --on-accent: #ffffff;
+  --stale: #8f580a;
+  --error: #b3261e;
+  --error-soft: #f8e6e3;
+  --sql: #3b5b99;
+  --sql-soft: #e7ecf5;
+  --py: #8a4a7b;
+  --py-soft: #f2e7ef;
+  --md: #6e685d;
+  --md-soft: #ece9e2;
+  --str: #7a6a4f;
+  --grid: #e6e2d9;
+  --axis: #c9c3b7;
+  --s1: #1f9d62;
+  --s2: #2f7ed8;
+  --s3: #e3a21a;
+  --s4: #e07ba6;
+  --s5: #6b50d8;
+  --s6: #e8733a;
+  --s7: #18a7a0;
+  --s8: #dd4a4a;
+
+  --sans: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --serif: 'Source Serif 4', 'Iowan Old Style', Georgia, serif;
+
+  --fs-xs: 11px;
+  --fs-sm: 12px;
+  --fs-md: 13px;
+  --fs-lg: 15px;
+  --code: 12px;
+  --row: 24px;
+  --head: 30px;
+  --pad: 8px;
+  --gap: 8px;
+  --ctl: 26px;
+  --radius: 6px;
+}
+
+:root[data-density='comfortable'] {
+  --fs-xs: 12px;
+  --fs-sm: 13px;
+  --fs-md: 14px;
+  --fs-lg: 17px;
+  --code: 13px;
+  --row: 32px;
+  --head: 36px;
+  --pad: 12px;
+  --gap: 12px;
+  --ctl: 30px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    --page: #1a1917;
+    --panel: #211f1c;
+    --chrome: #262420;
+    --hover: #2b2925;
+    --line: #322f2a;
+    --line-2: #4a463e;
+    --ink: #ece8e0;
+    --ink-2: #b4aea3;
+    --ink-3: #8d877b;
+    --accent: #6fcf9c;
+    --accent-2: #8ad9b0;
+    --accent-soft: #1f3a2d;
+    --on-accent: #0e1f17;
+    --stale: #e0a84a;
+    --error: #f08a7e;
+    --error-soft: #3a2421;
+    --sql: #9db4e6;
+    --sql-soft: #232b3a;
+    --py: #d49bc4;
+    --py-soft: #33242f;
+    --md: #a39d91;
+    --md-soft: #2b2925;
+    --str: #b8a98a;
+    --grid: #2c2a26;
+    --axis: #45423b;
+    --s1: #2fb37a;
+    --s2: #3d8fe6;
+    --s3: #cf8f12;
+    --s4: #de5a92;
+    --s5: #9483ec;
+    --s6: #e2682e;
+    --s7: #1fa79e;
+    --s8: #e56263;
+    color-scheme: dark;
+  }
+}
+
+:root[data-theme='dark'] {
+  --page: #1a1917;
+  --panel: #211f1c;
+  --chrome: #262420;
+  --hover: #2b2925;
+  --line: #322f2a;
+  --line-2: #4a463e;
+  --ink: #ece8e0;
+  --ink-2: #b4aea3;
+  --ink-3: #8d877b;
+  --accent: #6fcf9c;
+  --accent-2: #8ad9b0;
+  --accent-soft: #1f3a2d;
+  --on-accent: #0e1f17;
+  --stale: #e0a84a;
+  --error: #f08a7e;
+  --error-soft: #3a2421;
+  --sql: #9db4e6;
+  --sql-soft: #232b3a;
+  --py: #d49bc4;
+  --py-soft: #33242f;
+  --md: #a39d91;
+  --md-soft: #2b2925;
+  --str: #b8a98a;
+  --grid: #2c2a26;
+  --axis: #45423b;
+  --s1: #2fb37a;
+  --s2: #3d8fe6;
+  --s3: #cf8f12;
+  --s4: #de5a92;
+  --s5: #9483ec;
+  --s6: #e2682e;
+  --s7: #1fa79e;
+  --s8: #e56263;
+  color-scheme: dark;
+}

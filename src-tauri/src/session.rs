@@ -1,0 +1,130 @@
+//! Application state: the workspace, the engine and the kernel.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use crate::engine::Engine;
+use crate::notebook::{build_graph, Cell, CellKind, CellState, CellView, Graph, Notebook, NotebookTab, NotebookView};
+use crate::project::Project;
+use crate::sidecar::{PythonInfo, Sidecar};
+
+pub struct OpenNotebook {
+    pub path: Option<PathBuf>,
+    pub name: String,
+    pub nb: Notebook,
+    pub dirty: bool,
+    pub graph: Graph,
+    /// Tables each Python cell currently exposes to the engine.
+    pub registered: HashMap<String, Vec<String>>,
+}
+
+impl OpenNotebook {
+    pub fn new(path: Option<PathBuf>, name: String, mut nb: Notebook) -> Self {
+        for c in &mut nb.cells {
+            match c.kind {
+                CellKind::Sql => c.analyze_sql(),
+                CellKind::Chart => c.analyze_chart(),
+                _ => {}
+            }
+        }
+        let mut open = OpenNotebook {
+            path,
+            name,
+            nb,
+            dirty: false,
+            graph: Graph::default(),
+            registered: HashMap::new(),
+        };
+        open.refresh();
+        open
+    }
+
+    /// Rebuilds the graph and records any static problem on the cells it concerns.
+    pub fn refresh(&mut self) {
+        self.graph = build_graph(&self.nb.cells);
+        for c in &mut self.nb.cells {
+            c.problem = self.graph.problems.get(&c.id).cloned().or_else(|| c.analysis.error.clone());
+        }
+    }
+
+    pub fn cell(&mut self, id: &str) -> Option<&mut Cell> {
+        self.nb.cells.iter_mut().find(|c| c.id == id)
+    }
+
+    pub fn index_of(&self, id: &str) -> Option<usize> {
+        self.nb.cells.iter().position(|c| c.id == id)
+    }
+}
+
+#[derive(Default)]
+pub struct Workspace {
+    pub project: Option<Project>,
+    pub notebooks: Vec<OpenNotebook>,
+    pub active: usize,
+    pub cancel: Arc<AtomicBool>,
+    pub running: bool,
+    seq: u64,
+}
+
+impl Workspace {
+    /// The active notebook. Callers keep at least one notebook open.
+    pub fn notebook(&mut self) -> &mut OpenNotebook {
+        &mut self.notebooks[self.active]
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+}
+
+pub struct AppState {
+    pub engine: Arc<Engine>,
+    pub ws: Mutex<Workspace>,
+    pub sidecar: OnceLock<Arc<Sidecar>>,
+    pub python: Mutex<PythonInfo>,
+    /// Sends a snapshot to the frontend.
+    pub notify: Box<dyn Fn(NotebookView) + Send + Sync>,
+    /// `host:port` of the loopback socket the kernel reaches the engine through.
+    pub data_addr: String,
+}
+
+impl AppState {
+    pub fn sidecar(&self) -> Option<Arc<Sidecar>> {
+        self.sidecar.get().cloned()
+    }
+
+    /// A snapshot of the active notebook for the frontend.
+    pub fn view(&self) -> NotebookView {
+        let mut ws = self.ws.lock().unwrap();
+        ws.seq += 1;
+        let tabs = ws
+            .notebooks
+            .iter()
+            .map(|n| NotebookTab {
+                path: n.path.as_ref().map(|p| p.to_string_lossy().to_string()),
+                name: n.name.clone(),
+                dirty: n.dirty,
+            })
+            .collect();
+        let nb = &ws.notebooks[ws.active];
+        NotebookView {
+            path: nb.path.as_ref().map(|p| p.to_string_lossy().to_string()),
+            name: nb.name.clone(),
+            dirty: nb.dirty,
+            seq: ws.seq,
+            cells: nb.nb.cells.iter().map(CellView::from).collect(),
+            edges: nb.graph.edges.clone(),
+            stale: nb.nb.cells.iter().filter(|c| c.state == CellState::Stale).count(),
+            running: ws.running,
+            tabs,
+            active: ws.active,
+        }
+    }
+
+    /// Pushes a fresh snapshot to the frontend.
+    pub fn emit(&self) {
+        (self.notify)(self.view());
+    }
+}

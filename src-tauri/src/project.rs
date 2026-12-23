@@ -1,0 +1,156 @@
+//! A project is a folder: its notebooks and its data files.
+
+use std::fs;
+use std::path::Path;
+
+use serde::Serialize;
+
+use crate::engine::{quote_literal, ChartSpec, Engine};
+use crate::notebook::{Cell, CellKind, Notebook};
+
+pub type Result<T> = std::result::Result<T, String>;
+
+const NOTEBOOK_EXT: &str = "analyzer";
+const DATA_EXTS: [&str; 10] = ["csv", "tsv", "parquet", "json", "jsonl", "xlsx", "xls", "db", "duckdb", "arrow"];
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Project {
+    pub path: String,
+    pub name: String,
+    pub notebooks: Vec<String>,
+    pub files: Vec<ProjectFile>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProjectFile {
+    pub name: String,
+    pub path: String,
+    pub size: u64,
+}
+
+pub fn scan(dir: &Path) -> Result<Project> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    let mut notebooks = Vec::new();
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()) else { continue };
+        let name = entry.file_name().to_string_lossy().to_string();
+        if ext == NOTEBOOK_EXT {
+            notebooks.push(name);
+        } else if DATA_EXTS.contains(&ext.as_str()) {
+            files.push(ProjectFile {
+                name,
+                path: path.to_string_lossy().to_string(),
+                size: entry.metadata().map(|m| m.len()).unwrap_or(0),
+            });
+        }
+    }
+    notebooks.sort();
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| dir.to_string_lossy().to_string());
+    Ok(Project { path: dir.to_string_lossy().to_string(), name, notebooks, files })
+}
+
+pub fn load_notebook(path: &Path) -> Result<Notebook> {
+    let text = fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("{} is not a valid notebook: {e}", path.display()))
+}
+
+pub fn save_notebook(path: &Path, nb: &Notebook) -> Result<()> {
+    let text = serde_json::to_string_pretty(nb).map_err(|e| e.to_string())?;
+    fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+const SAMPLE_VERSION: &str = "2";
+
+/// Writes a small sample project so the app has something to show on first launch.
+pub fn create_sample(dir: &Path, engine: &Engine) -> Result<()> {
+    fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let stamp = dir.join(".sample-version");
+    if fs::read_to_string(&stamp).unwrap_or_default().trim() != SAMPLE_VERSION {
+        // A sample from an older version: start it over.
+        let _ = fs::remove_file(dir.join("sales.parquet"));
+        let _ = fs::remove_file(dir.join("01-sales-analysis.analyzer"));
+        fs::write(&stamp, SAMPLE_VERSION).map_err(|e| format!("cannot write {}: {e}", stamp.display()))?;
+    }
+    let sales = dir.join("sales.parquet");
+    if !sales.exists() {
+        let sql = format!(
+            "COPY (
+                WITH raw AS (
+                    SELECT i, hash(i) AS h1, hash(i * 7) AS h2, hash(i * 13) AS h3, hash(i * 17) AS h5
+                    FROM range(60000) t(i)
+                )
+                SELECT
+                    100000 + i AS order_id,
+                    DATE '2025-01-01' + CAST(i * 0.012 AS INTEGER) AS order_date,
+                    CASE
+                        WHEN h1 % 100 < 31 THEN 'North'
+                        WHEN h1 % 100 < 54 THEN 'West'
+                        WHEN h1 % 100 < 72 THEN 'East'
+                        WHEN h1 % 100 < 87 THEN 'South'
+                        WHEN h1 % 100 < 96 THEN 'Central'
+                        ELSE 'Other'
+                    END AS region,
+                    (ARRAY['Widget A', 'Widget B', 'Widget C', 'Widget D'])[1 + CAST(h2 % 4 AS INTEGER)] AS product,
+                    round((20 + CAST(h3 % 900 AS DOUBLE)) * (CASE WHEN h1 % 100 < 31 THEN 1.3 WHEN h1 % 100 < 54 THEN 1.1 ELSE 0.9 END), 2) AS amount,
+                    5000 + CAST(h5 % 4000 AS INTEGER) AS customer_id
+                FROM raw
+            ) TO {} (FORMAT PARQUET)",
+            quote_literal(&sales.to_string_lossy())
+        );
+        engine.execute(&sql)?;
+    }
+    let notebook = dir.join("01-sales-analysis.analyzer");
+    if !notebook.exists() {
+        save_notebook(&notebook, &sample_notebook())?;
+    }
+    Ok(())
+}
+
+fn sample_notebook() -> Notebook {
+    let sql = |id: &str, name: &str, source: &str| Cell::new(id.to_string(), CellKind::Sql, name.to_string(), source.to_string());
+    let mut top = sql(
+        "c4",
+        "top",
+        "import polars as pl\n\ntop = sql(\"SELECT * FROM top_regions\")\ntop.head(10)",
+    );
+    top.kind = CellKind::Python;
+    let mut notes = sql("c5", "", "## Findings\n\nNorth leads revenue. Replace this with what you find.");
+    notes.kind = CellKind::Markdown;
+    let mut chart = sql("c6", "", "");
+    chart.kind = CellKind::Chart;
+    chart.chart = Some(ChartSpec {
+        source: "top_regions".to_string(),
+        mark: "bar".to_string(),
+        x: "region".to_string(),
+        y: Some("revenue".to_string()),
+        color: None,
+        aggregate: "none".to_string(),
+        time_unit: None,
+        title: None,
+    });
+    Notebook {
+        version: 1,
+        cells: vec![
+            sql("c1", "sales_2026", "SELECT * FROM read_parquet('sales.parquet')\nWHERE order_date >= DATE '2026-01-01'"),
+            sql(
+                "c2",
+                "top_regions",
+                "SELECT region, round(sum(amount)) AS revenue, count(*) AS orders\nFROM sales_2026\nGROUP BY 1\nORDER BY 2 DESC",
+            ),
+            sql(
+                "c3",
+                "monthly",
+                "SELECT date_trunc('month', order_date) AS month, round(sum(amount)) AS revenue\nFROM sales_2026\nGROUP BY 1\nORDER BY 1",
+            ),
+            top,
+            notes,
+            chart,
+        ],
+    }
+}
