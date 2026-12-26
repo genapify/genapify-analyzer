@@ -7,7 +7,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { dirname, resolve } from "node:path";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
@@ -107,6 +109,8 @@ class Sidecar {
   }
 }
 
+const CONFIGURE = { type: "configure", provider: "anthropic", model: "claude-sonnet-5-6", apiKey: null, thinkingLevel: "off" };
+
 // The model asks for a table, then answers.
 const SCRIPT = [
   { tool: { name: "describe_table", arguments: { name: "orders" } } },
@@ -174,7 +178,7 @@ test("a tool that fails comes back to the model as an error", async (t) => {
   t.after(() => sidecar.stop());
   await sidecar.next("ready");
 
-  sidecar.send({ type: "configure", provider: "anthropic", model: "claude-sonnet-5-6", apiKey: null, thinkingLevel: "off" });
+  sidecar.send({ ...CONFIGURE, sessionsDir: null, cwd: null });
   sidecar.send({ type: "catalogue", tools: TOOLS });
   sidecar.send({ type: "prompt", requestId: "r2", text: "What is in the orders table?", context: "" });
 
@@ -197,7 +201,7 @@ test("the conversation carries from one turn to the next", async (t) => {
   t.after(() => sidecar.stop());
   await sidecar.next("ready");
 
-  const configure = { type: "configure", provider: "anthropic", model: "claude-sonnet-5-6", apiKey: null, thinkingLevel: "off" };
+  const configure = { ...CONFIGURE, sessionsDir: null, cwd: null };
   sidecar.send(configure);
   sidecar.send({ type: "prompt", requestId: "r1", text: "one", context: "" });
   assert.equal(await sidecar.answer("r1"), "first");
@@ -208,13 +212,130 @@ test("the conversation carries from one turn to the next", async (t) => {
   assert.equal(await sidecar.answer("r2"), "second");
 });
 
+test("a conversation is kept for the project, and can be opened again", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "analyzer-agent-"));
+  const sidecar = new Sidecar([{ text: "first" }, { text: "second" }]);
+  t.after(async () => {
+    await sidecar.stop();
+    await rm(dir, { recursive: true, force: true });
+  });
+  await sidecar.next("ready");
+
+  sidecar.send({ ...CONFIGURE, sessionsDir: dir, cwd: "/projects/demo" });
+  sidecar.send({ type: "prompt", requestId: "r1", text: "one", context: "Notebook: demo" });
+  assert.equal(await sidecar.answer("r1"), "first");
+
+  // The conversation was written where the backend said it would be.
+  const files = (await readdir(dir)).filter((name) => name.endsWith(".jsonl"));
+  assert.equal(files.length, 1);
+  const id = files[0].replace(".jsonl", "");
+  const created = await sidecar.next("session");
+  assert.equal(created.id, id, "the sidecar says which conversation it started");
+  assert.deepEqual(created.messages, []);
+  const written = await readFile(join(dir, files[0]), "utf8");
+  assert.match(written, /"type":"session"/);
+  assert.match(written, /"cwd":"\/projects\/demo"/);
+
+  // A second turn goes into the same conversation.
+  sidecar.send({ type: "prompt", requestId: "r2", text: "two", context: "" });
+  assert.equal(await sidecar.answer("r2"), "second");
+  const again = await readFile(join(dir, files[0]), "utf8");
+  assert.match(again, /second/);
+
+  // Opening it says what was said, without the state of the app that went along.
+  sidecar.send({ type: "session", action: "open", id });
+  const opened = await sidecar.next("session");
+  assert.equal(opened.id, id);
+  assert.deepEqual(opened.messages, [
+    { role: "user", text: "one" },
+    { role: "assistant", text: "first" },
+    { role: "user", text: "two" },
+    { role: "assistant", text: "second" },
+  ]);
+});
+
+test("changing the model keeps the conversation", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "analyzer-agent-"));
+  const sidecar = new Sidecar([{ text: "first" }, { text: "second" }]);
+  t.after(async () => {
+    await sidecar.stop();
+    await rm(dir, { recursive: true, force: true });
+  });
+  await sidecar.next("ready");
+
+  sidecar.send({ ...CONFIGURE, sessionsDir: dir, cwd: "/projects/demo" });
+  sidecar.send({ type: "prompt", requestId: "r1", text: "one", context: "" });
+  await sidecar.answer("r1");
+  await sidecar.next("session");
+
+  // Another model, the same conversation: nothing is started again.
+  sidecar.send({ ...CONFIGURE, model: "claude-opus-5-6", sessionsDir: dir, cwd: "/projects/demo" });
+  sidecar.send({ type: "prompt", requestId: "r2", text: "two", context: "" });
+  await sidecar.answer("r2");
+
+  // Both turns are in the one conversation. (The scripted provider starts its
+  // script again for the new model, so what the assistant said is not the point.)
+  const files = (await readdir(dir)).filter((name) => name.endsWith(".jsonl"));
+  assert.equal(files.length, 1, "one conversation, whatever the model");
+  const kept = await readFile(join(dir, files[0]), "utf8");
+  assert.match(kept, /"text":"one"/);
+  assert.match(kept, /"text":"two"/);
+});
+
+test("a new conversation starts with nothing", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "analyzer-agent-"));
+  const sidecar = new Sidecar([{ text: "first" }, { text: "second" }]);
+  t.after(async () => {
+    await sidecar.stop();
+    await rm(dir, { recursive: true, force: true });
+  });
+  await sidecar.next("ready");
+
+  sidecar.send({ ...CONFIGURE, sessionsDir: dir, cwd: "/projects/demo" });
+  sidecar.send({ type: "prompt", requestId: "r1", text: "one", context: "" });
+  await sidecar.answer("r1");
+  sidecar.send({ type: "session", action: "new" });
+  sidecar.send({ type: "prompt", requestId: "r2", text: "two", context: "" });
+  await sidecar.answer("r2");
+
+  const files = (await readdir(dir)).filter((name) => name.endsWith(".jsonl"));
+  assert.equal(files.length, 2, "each conversation is its own file");
+});
+
+test("an id that is not a conversation id is refused", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "analyzer-agent-"));
+  const sidecar = new Sidecar();
+  t.after(async () => {
+    await sidecar.stop();
+    await rm(dir, { recursive: true, force: true });
+  });
+  await sidecar.next("ready");
+  sidecar.send({ ...CONFIGURE, sessionsDir: dir, cwd: null });
+  sidecar.send({ type: "session", action: "open", id: "../../etc/passwd" });
+  const error = await sidecar.next("error");
+  assert.match(error.message, /conversation id/);
+});
+
+test("a failure from the provider is reported with what kind it was", async (t) => {
+  const sidecar = new Sidecar([{ error: "401 authentication_error: invalid x-api-key" }]);
+  t.after(() => sidecar.stop());
+  await sidecar.next("ready");
+
+  sidecar.send({ ...CONFIGURE, sessionsDir: null, cwd: null });
+  sidecar.send({ type: "prompt", requestId: "r1", text: "hello", context: "" });
+  const error = await sidecar.next("error");
+  assert.equal(error.kind, "auth");
+  assert.match(error.message, /API key/);
+  assert.equal(error.requestId, "r1");
+});
+
 test("a message that is not JSON does not stop the sidecar", async (t) => {
   const sidecar = new Sidecar();
   t.after(() => sidecar.stop());
   await sidecar.next("ready");
 
   sidecar.child.stdin.write("not json\n");
-  sidecar.send({ type: "configure", provider: "anthropic", model: "claude-sonnet-5-6", apiKey: null, thinkingLevel: "off" });
+  sidecar.send({ ...CONFIGURE, sessionsDir: null, cwd: null });
   sidecar.send({ type: "catalogue", tools: TOOLS });
   sidecar.send({ type: "prompt", requestId: "r3", text: "hello", context: "" });
 

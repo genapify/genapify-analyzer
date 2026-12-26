@@ -16,6 +16,23 @@ export function ask(attachment: AgentAttachment, question?: string): void {
   useApp.getState().focusPane('assistant');
 }
 
+/** Points the assistant at something and asks straight away. */
+export function askNow(attachment: AgentAttachment, question: string): void {
+  useAgent.getState().attach(attachment);
+  useApp.getState().focusPane('assistant');
+  void useAgent.getState().send(question);
+}
+
+/** The chip for the notebook as a whole. */
+export function notebookAttachment(): AgentAttachment {
+  return { id: 'notebook', kind: 'notebook', label: 'Notebook' };
+}
+
+/** The chip for a file in the project. */
+export function fileAttachment(path: string, name: string): AgentAttachment {
+  return { id: path, kind: 'file', label: name };
+}
+
 /** The chip for a cell. */
 export function cellAttachment(cell: Cell, index: number): AgentAttachment {
   const failed = cell.state === 'error';

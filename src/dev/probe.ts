@@ -3,6 +3,7 @@
 // Start the app with VITE_ANALYZER_PROBE=1, open the sample project, and read the
 // "[ui]" lines. It is never part of a production build.
 
+import { assistantSteps } from './agent-probe';
 import { api } from '../lib/ipc';
 import { assignSeries } from '../lib/series';
 import type { CellKind } from '../lib/types';
@@ -858,6 +859,9 @@ async function main() {
       messages: useAgent.getState().messages.map((m) => ({ role: m.role, text: m.text })),
     });
   });
+
+  // The assistant's newer parts: pointing with @, a question, steering, conversations.
+  await assistantSteps({ step, send, until, sleep, byText, text, setValue });
 
   await step('theme', async () => {
     document.querySelector<HTMLElement>('[aria-label="Switch to dark theme"]')?.click();

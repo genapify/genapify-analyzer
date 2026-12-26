@@ -1482,9 +1482,14 @@ button.chip:hover {
   margin-left: auto;
   background: var(--accent-soft);
 }
+/* The assistant's words sit on the column itself. In a page-coloured bubble they were the
+   colour of the table in the Explorer beside them, and the two columns read as one. */
 .msg.bot {
-  background: var(--page);
-  border: 1px solid var(--line);
+  max-width: none;
+  padding: 2px 2px 10px;
+  border: 0;
+  border-radius: 0;
+  background: none;
 }
 .composer {
   display: flex;
@@ -1874,7 +1879,7 @@ button.chip:hover {
   padding: 5px 10px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: var(--page);
+  background: var(--chrome);
   font-size: var(--fs-xs);
   color: var(--ink-3);
 }
@@ -1888,7 +1893,7 @@ button.chip:hover {
   padding: 10px;
   border: 1px solid var(--line-2);
   border-radius: 8px;
-  background: var(--page);
+  background: var(--chrome);
 }
 .approval-head {
   margin-bottom: 6px;
@@ -1897,7 +1902,7 @@ button.chip:hover {
   margin: 0 0 8px;
   padding: 6px 8px;
   border-radius: 6px;
-  background: var(--chrome);
+  background: var(--panel);
   font-family: var(--mono);
   font-size: var(--fs-xs);
   color: var(--ink-2);
@@ -1919,4 +1924,163 @@ button.chip:hover {
 .composer-row {
   display: flex;
   gap: 6px;
+}
+
+/* Pointing at something with @ */
+
+.mentions {
+  display: flex;
+  flex-direction: column;
+  max-height: 220px;
+  overflow-y: auto;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  background: var(--page);
+}
+.mention {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border: 0;
+  background: none;
+  font-size: var(--fs-sm);
+  color: var(--ink-2);
+  text-align: left;
+  cursor: pointer;
+}
+.mention svg {
+  flex: none;
+  color: var(--ink-3);
+}
+.mention.chosen {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+/* The conversations had in this project */
+
+.sessions {
+  width: 280px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+.sessions-head {
+  padding: 4px 6px 6px;
+  font-size: var(--fs-xs);
+  color: var(--ink-3);
+}
+.sessions .hint {
+  margin: 0;
+  padding: 4px 6px 8px;
+}
+.session {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: 4px;
+}
+.session.current {
+  background: var(--accent-soft);
+}
+.session-open {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 5px 6px;
+  border: 0;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+}
+.session-open:hover .session-title {
+  color: var(--accent);
+}
+.session-title {
+  font-size: var(--fs-sm);
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.session-when {
+  font-size: var(--fs-xs);
+  color: var(--ink-3);
+}
+.session-new {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  margin-top: 6px;
+}
+
+/* A question from the assistant */
+
+.question-text {
+  margin: 0 0 8px;
+  font-size: var(--fs-sm);
+  color: var(--ink);
+}
+.question-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.question-input {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.question-input input {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  background: var(--page);
+}
+
+/* The tools a project allows */
+
+.toollist {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.toolrow {
+  display: grid;
+  grid-template-columns: auto auto auto 1fr;
+  align-items: baseline;
+  gap: 6px;
+  padding: 3px 0;
+  font-size: var(--fs-sm);
+  color: var(--ink-2);
+  cursor: pointer;
+}
+.tooldesc {
+  font-size: var(--fs-xs);
+  color: var(--ink-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* The dialog makes every field fill its row; a switch is not a field. */
+.field .toolrow input[type='checkbox'] {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+/* A message sent while the assistant was working */
+
+.msg .hint {
+  display: block;
+  margin-bottom: 2px;
 }

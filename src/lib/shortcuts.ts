@@ -41,6 +41,13 @@ export const SHORTCUTS: ShortcutGroup[] = [
     ],
   },
   {
+    group: 'Assistant',
+    items: [
+      ['Ask about the cell under the pointer', '⇧⌘A'],
+      ['Ask the assistant, with nothing attached', '⌘4'],
+    ],
+  },
+  {
     group: 'View',
     items: [
       ['Settings', '⌘,'],

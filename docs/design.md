@@ -74,11 +74,16 @@ Reactive, in the style of marimo, triggered on demand.
 
 The conversation, in the fourth column. It answers in prose, rendered as markdown, and it streams.
 
-- **Context chips.** Above the composer, the things the user pointed at: a cell, a group of cells, a table, the notebook. A chip points at something; the assistant fetches it from the backend when it wants it, so nothing is copied into the conversation.
-- **Help buttons.** The notebook offers a way to ask about the thing under the pointer: a button in the cell header, a link under an error, a button in the selection bar, and a link under a table. Each attaches a chip, opens the composer and starts the question off.
+- **Context chips.** Above the composer, the things the user pointed at: a cell, a group of cells, a table, a file, the notebook. A chip points at something; the assistant fetches it from the backend when it wants it, so nothing is copied into the conversation.
+- **Pointing with @.** Typing @ in the composer lists the cells, tables and files, narrowed as the user types. Picking one attaches its chip. Arrow keys move, Enter takes, Escape puts the list away.
+- **Help buttons.** The notebook offers a way to ask about the thing under the pointer: a button in the cell header, a link under an error, a button in the selection bar, and two links under a table. Each attaches a chip, opens the composer and starts the question off. ⇧⌘A does the same for the cell under the pointer.
+- **Steering.** While the assistant works, the composer says "Tell the assistant what to do instead". What is sent then goes to the assistant mid-turn; it changes course and says so.
 - **Tools.** A card appears while the assistant reads something. A chart it writes is a chart cell like any other: it draws itself from the table, in the same colours, and it follows that table when the cell behind it re-runs.
-- **Approval.** Every operation the assistant wants to do is shown before it happens, with what it is about to do. The user allows it or does not. The setting offers three modes: ask for every operation, ask only before changes, or allow everything.
-- **Settings.** The model, and the key, which lives in the operating system's keychain.
+- **Permission.** Every operation the assistant wants to do is shown before it happens, with what it is about to do. The user allows it or does not. The setting offers three modes: ask for every operation, ask only before changes, or allow everything.
+- **Questions.** The assistant can ask the user something and wait. The card offers the answers it suggests, a place to type another, and a way to say nothing.
+- **Conversations.** A clock in the header lists what was said in this project, newest first. One click opens an earlier conversation; the most recent is picked up when the app starts. Each can be forgotten, and a new one started.
+- **Settings.** The model, the thinking level, the permission mode, the key (which lives in the operating system's keychain), and a switch for each tool the assistant may use in this project.
+- **Failures.** A provider failure is named for what it was: the key, the rate limit, the credit, the provider being busy, the network.
 
 The assistant runs in its own process. If it stops, the pane says so and the notebook carries on.
 

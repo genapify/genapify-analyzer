@@ -230,6 +230,8 @@ export interface AgentStatus {
   node: string | null;
   models: AgentModel[];
   busy: boolean;
+  /** The names of the environment variables the assistant's process was started with. */
+  env: string[];
 }
 
 /** How the assistant is set up. */
@@ -257,18 +259,53 @@ export interface AgentToolCall {
   status: string;
 }
 
+/** A question the assistant is waiting for the user to answer. */
+export interface AgentQuestion {
+  callId: string;
+  question: string;
+  options: string[];
+}
+
+/** A tool the assistant can use. */
+export interface AgentToolInfo {
+  name: string;
+  label: string;
+  description: string;
+  writes: boolean;
+}
+
+/** Which tools are turned off for the project that is open. */
+export interface AgentPolicy {
+  disabled: string[];
+}
+
+/** A conversation that was had in this project. */
+export interface AgentSession {
+  id: string;
+  title: string;
+  /** When it was last written to, in seconds since 1970. */
+  updated: number;
+  messages: number;
+}
+
 /** A message in the conversation. */
 export interface AgentMessage {
   id: string;
   role: 'user' | 'assistant' | 'error';
   text: string;
+  /** Whether the assistant is still writing it. */
+  streaming?: boolean;
+  /** For an error: what kind of thing went wrong. */
+  kind?: string;
+  /** For a message sent while the assistant was working: it changed course. */
+  steered?: boolean;
 }
 
 /** Something the user pointed at, so the assistant knows what they mean. */
 export interface AgentAttachment {
   id: string;
   label: string;
-  kind: 'cell' | 'cells' | 'table' | 'notebook';
+  kind: 'cell' | 'cells' | 'table' | 'notebook' | 'file';
 }
 
 // ---- Accounts ----

@@ -1,9 +1,11 @@
 // Everything the command palette can do. Built fresh each time the palette opens.
 
 import * as actions from './actions';
+import { ask, askNow, cellAttachment, tableAttachment } from './ask';
 import { useDialog } from './dialog';
 import { focusCell } from './cells';
 import { joinPath, stripExtension } from '../components/ui';
+import { useAgent } from '../store/agent';
 import { useApp, type PaneId } from '../store/app';
 import { KIND_LABEL, type Cell } from './types';
 
@@ -78,6 +80,14 @@ export function buildCommands(): Command[] {
   }
 
   add({ id: 'find', group: 'Notebook', title: 'Find in the notebook', keywords: 'search text', shortcut: '⌘F', run: () => s.openFind() });
+
+  add({ id: 'ask', group: 'Assistant', title: 'Ask the assistant…', keywords: 'question chat help', shortcut: '⌘4', run: () => s.focusPane('assistant') });
+  if (active) {
+    add({ id: 'explain', group: 'Assistant', title: `Explain cell ${number}`, keywords: 'ask what does', disabled: running, run: () => askNow(cellAttachment(active, activeIndex), 'Explain this cell.') });
+  }
+  const activePin = s.activePin;
+  add({ id: 'ask-table', group: 'Assistant', title: activePin ? `Chart ${activePin}` : 'Chart a table…', keywords: 'ask plot graph visualise', disabled: running || !activePin, run: () => activePin && ask(tableAttachment(activePin), 'Make a chart of this table.') });
+  add({ id: 'new-conversation', group: 'Assistant', title: 'New conversation', keywords: 'chat reset clear', run: () => void useAgent.getState().newSession() });
   add({ id: 'shortcuts', group: 'View', title: 'Show keyboard shortcuts', keywords: 'help keys', shortcut: '⌘/', run: () => useDialog.getState().showShortcuts() });
 
   add({ id: 'toggle-sources', group: 'View', title: 'Toggle Sources', keywords: 'sidebar left collapse expand hide show', shortcut: '⌘B', run: () => s.commandPanel('left', 'toggle') });

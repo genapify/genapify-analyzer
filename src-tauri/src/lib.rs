@@ -51,7 +51,8 @@ pub fn run() {
                 data_addr: data_addr.clone(),
                 setting_up: AtomicBool::new(false),
             });
-            let agent = agent::AgentSidecar::new(state.clone());
+            let data_dir = app.path().app_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("analyzer"));
+            let agent = agent::AgentSidecar::new(state.clone(), data_dir);
             let _ = state.agent.set(agent);
             let sidecar = sidecar::Sidecar::new({
                 let state = state.clone();
@@ -154,7 +155,14 @@ pub fn run() {
             commands::agent_approve,
             commands::agent_abort,
             commands::agent_steer,
-            commands::agent_reset,
+            commands::agent_answer,
+            commands::agent_tools,
+            commands::agent_policy_get,
+            commands::agent_policy_set,
+            commands::agent_sessions,
+            commands::agent_session_open,
+            commands::agent_session_new,
+            commands::agent_session_delete,
         ])
         .on_window_event(|window, event| {
             // Unsaved work stops the window from closing; the frontend asks what to do with it.

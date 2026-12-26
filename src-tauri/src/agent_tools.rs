@@ -8,6 +8,10 @@
 //! Nothing here happens without the user's permission. The permission mode
 //! says how much the user has to be asked about; by default they are asked
 //! about every operation, reading as well as writing.
+//!
+//! The notebook and the assistant are peers. Reads of the engine wait only a
+//! moment for it and are stopped on their own if they run long, so the
+//! assistant can neither hold up the notebook nor be held up by it.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,17 +19,20 @@ use std::time::Duration;
 use duckdb::arrow::datatypes::SchemaRef;
 use duckdb::arrow::record_batch::RecordBatch;
 use duckdb::arrow::util::display::{ArrayFormatter, FormatOptions};
+use duckdb::Connection;
 use serde_json::{json, Value};
 use sqlparser::ast::Statement;
 use sqlparser::dialect::DuckDbDialect;
 use sqlparser::parser::Parser;
 
-use crate::engine::ChartSpec;
+use crate::engine::{self, AssistantRead, AssistantSlot, ChartSpec};
 use crate::notebook::{CellKind, CellState};
 use crate::session::AppState;
 
-/// How long a query the assistant asked for may run.
-const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a read waits for the engine before saying the notebook is busy.
+const READ_WAIT: Duration = Duration::from_secs(2);
+/// How long a read may run before it is stopped.
+const READ_LIMIT: Duration = Duration::from_secs(15);
 /// The most rows a query the assistant asked for may return.
 const QUERY_ROW_LIMIT: usize = 200;
 
@@ -35,7 +42,7 @@ pub struct ToolSpec {
     pub description: &'static str,
     /// The schema as JSON, so that it can live in a constant.
     pub parameters: &'static str,
-    /// Whether this changes the notebook, the files or the engine.
+    /// Whether this changes the notebook, the files or what the app has open.
     pub writes: bool,
 }
 
@@ -142,6 +149,33 @@ const READ_FILE: ToolSpec = ToolSpec {
     writes: false,
 };
 
+const LIST_NOTEBOOKS: ToolSpec = ToolSpec {
+    name: "list_notebooks",
+    label: "List notebooks",
+    description: "The notebooks in the project, which one is open, and which one the user is looking at.",
+    parameters: r#"{ "type": "object", "properties": {} }"#,
+    writes: false,
+};
+
+const ASK_USER: ToolSpec = ToolSpec {
+    name: "ask_user",
+    label: "Ask the user",
+    description: "Ask the user a question and wait for the answer. Use it when the answer decides what to do next and the notebook cannot tell you.",
+    parameters: r#"{
+        "type": "object",
+        "properties": {
+            "question": { "type": "string", "description": "The question, in one sentence." },
+            "options": {
+                "type": "array",
+                "description": "Answers the user can pick from. Leave it out to let them type.",
+                "items": { "type": "string" }
+            }
+        },
+        "required": ["question"]
+    }"#,
+    writes: false,
+};
+
 const ADD_CELL: ToolSpec = ToolSpec {
     name: "add_cell",
     label: "Add cell",
@@ -234,20 +268,6 @@ const SET_CHART: ToolSpec = ToolSpec {
     writes: true,
 };
 
-const RUN_CELLS: ToolSpec = ToolSpec {
-    name: "run_cells",
-    label: "Run cells",
-    description: "Run cells and everything that depends on them, and wait for the run to finish.",
-    parameters: r#"{
-        "type": "object",
-        "properties": {
-            "ids": { "type": "array", "description": "The cells to run.", "items": { "type": "string" } }
-        },
-        "required": ["ids"]
-    }"#,
-    writes: true,
-};
-
 const ADD_CHART: ToolSpec = ToolSpec {
     name: "add_chart",
     label: "Add chart",
@@ -273,6 +293,20 @@ const ADD_CHART: ToolSpec = ToolSpec {
     writes: true,
 };
 
+const RUN_CELLS: ToolSpec = ToolSpec {
+    name: "run_cells",
+    label: "Run cells",
+    description: "Run cells and everything that depends on them, and wait for the run to finish.",
+    parameters: r#"{
+        "type": "object",
+        "properties": {
+            "ids": { "type": "array", "description": "The cells to run.", "items": { "type": "string" } }
+        },
+        "required": ["ids"]
+    }"#,
+    writes: true,
+};
+
 const WRITE_FILE: ToolSpec = ToolSpec {
     name: "write_file",
     label: "Write file",
@@ -288,7 +322,21 @@ const WRITE_FILE: ToolSpec = ToolSpec {
     writes: true,
 };
 
-const ALL: [ToolSpec; 16] = [
+const OPEN_NOTEBOOK: ToolSpec = ToolSpec {
+    name: "open_notebook",
+    label: "Open notebook",
+    description: "Open another notebook in the project, or bring it forward when it is already open. The user sees it before it opens.",
+    parameters: r#"{
+        "type": "object",
+        "properties": {
+            "path": { "type": "string", "description": "The notebook's path, relative to the project folder." }
+        },
+        "required": ["path"]
+    }"#,
+    writes: true,
+};
+
+const ALL: [ToolSpec; 19] = [
     LIST_CONTEXT,
     DESCRIBE_TABLE,
     PROFILE_TABLE,
@@ -297,6 +345,8 @@ const ALL: [ToolSpec; 16] = [
     READ_CELL,
     LIST_FILES,
     READ_FILE,
+    LIST_NOTEBOOKS,
+    ASK_USER,
     ADD_CELL,
     UPDATE_CELL,
     DELETE_CELL,
@@ -305,6 +355,7 @@ const ALL: [ToolSpec; 16] = [
     ADD_CHART,
     RUN_CELLS,
     WRITE_FILE,
+    OPEN_NOTEBOOK,
 ];
 
 pub fn all() -> &'static [ToolSpec] {
@@ -313,6 +364,28 @@ pub fn all() -> &'static [ToolSpec] {
 
 /// The catalog, in the shape the sidecar takes it.
 pub fn catalog() -> Vec<Value> {
+    catalog_without(&[])
+}
+
+/// The catalog without the tools that are turned off for this project.
+pub fn catalog_without(disabled: &[String]) -> Vec<Value> {
+    all()
+        .iter()
+        .filter(|spec| !disabled.iter().any(|name| name == spec.name))
+        .map(|spec| {
+            json!({
+                "name": spec.name,
+                "label": spec.label,
+                "description": spec.description,
+                "writes": spec.writes,
+                "parameters": serde_json::from_str(spec.parameters).unwrap_or_else(|_| json!({ "type": "object" })),
+            })
+        })
+        .collect()
+}
+
+/// The tools, as the settings list them.
+pub fn describe() -> Vec<Value> {
     all()
         .iter()
         .map(|spec| {
@@ -320,7 +393,7 @@ pub fn catalog() -> Vec<Value> {
                 "name": spec.name,
                 "label": spec.label,
                 "description": spec.description,
-                "parameters": serde_json::from_str(spec.parameters).unwrap_or_else(|_| json!({ "type": "object" })),
+                "writes": spec.writes,
             })
         })
         .collect()
@@ -389,6 +462,19 @@ pub fn preview(state: &AppState, name: &str, arguments: &Value) -> String {
                 serde_json::to_string_pretty(&spec).unwrap_or_default()
             )
         }
+        "add_chart" => {
+            let spec = chart_spec(arguments).ok();
+            match spec {
+                Some(spec) => format!(
+                    "Add a {} chart of {} by {}{}.",
+                    spec.mark,
+                    spec.source,
+                    spec.x,
+                    spec.y.map(|y| format!(" and {y}")).unwrap_or_default()
+                ),
+                None => "Add a chart.".to_string(),
+            }
+        }
         "run_cells" => {
             let ids: Vec<String> = arguments
                 .get("ids")
@@ -401,6 +487,10 @@ pub fn preview(state: &AppState, name: &str, arguments: &Value) -> String {
         "write_file" => {
             let path = arguments.get("path").and_then(|v| v.as_str()).unwrap_or("");
             format!("Write the file {path}.")
+        }
+        "open_notebook" => {
+            let path = arguments.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            format!("Open the notebook {path}.")
         }
         _ => format!("Run {name}."),
     }
@@ -417,6 +507,9 @@ pub async fn run(state: &Arc<AppState>, name: &str, arguments: &Value) -> Result
         "read_cell" => read_cell(state, arguments),
         "list_files" => list_files(state),
         "read_file" => read_file(state, arguments),
+        "list_notebooks" => list_notebooks(state),
+        // The user answers this one themselves; the supervisor handles it.
+        "ask_user" => Err("that question is for the user to answer".to_string()),
         "add_cell" => add_cell(state, arguments).await,
         "update_cell" => update_cell(state, arguments).await,
         "delete_cell" => delete_cell(state, arguments),
@@ -425,6 +518,7 @@ pub async fn run(state: &Arc<AppState>, name: &str, arguments: &Value) -> Result
         "add_chart" => add_chart(state, arguments),
         "run_cells" => run_cells(state, arguments).await,
         "write_file" => write_file(state, arguments),
+        "open_notebook" => open_notebook(state, arguments),
         other => Err(format!("there is no tool called {other}")),
     }
 }
@@ -455,12 +549,14 @@ pub fn context_block(state: &AppState, attachments: &[crate::agent::AgentAttachm
             ));
         }
     }
-    if let Ok(catalog) = state.engine.catalog() {
-        if !catalog.is_empty() {
+    match engine_read(state, |conn| engine::catalog_on(conn)) {
+        Ok(catalog) if !catalog.is_empty() => {
             out.push_str("\nTables: ");
             let names: Vec<&str> = catalog.iter().map(|item| item.name.as_str()).collect();
             out.push_str(&names.join(", "));
         }
+        Ok(_) => {}
+        Err(_) => out.push_str("\nTables: the notebook is busy, so they cannot be listed right now"),
     }
     out
 }
@@ -490,7 +586,7 @@ fn list_context(state: &AppState) -> Result<(String, Value), String> {
         }
     }
 
-    let catalog = state.engine.catalog().map_err(|e| e.to_string())?;
+    let catalog = engine_read(state, |conn| engine::catalog_on(conn))?;
     if catalog.is_empty() {
         out.push_str("\nThe catalog is empty.\n");
     } else {
@@ -522,20 +618,30 @@ fn list_context(state: &AppState) -> Result<(String, Value), String> {
 /// The shape of a table.
 fn describe_table(state: &AppState, arguments: &Value) -> Result<(String, Value), String> {
     let name = table_name(arguments)?;
-    let info = state.engine.table_info(&name).map_err(|e| e.to_string())?;
-    let mut out = format!("{}\n{} rows\n", info.name, info.rows);
-    for column in &info.columns {
-        out.push_str(&format!("  {}: {}\n", column.name, column.data_type));
+    let (rows, columns) = engine_read(state, move |conn| {
+        let table = engine::sql_on(conn, &name);
+        let rows = engine::scalar_u64_on(conn, &format!("SELECT count(*) FROM {table}"))?;
+        let (schema, _) = engine::query_on(conn, &format!("SELECT * FROM {table} LIMIT 0"), &[])?;
+        let columns: Vec<(String, String)> = schema
+            .fields()
+            .iter()
+            .map(|field| (field.name().clone(), field.data_type().to_string()))
+            .collect();
+        Ok((rows, columns))
+    })?;
+    let mut out = format!("{rows} rows\n");
+    for (name, data_type) in &columns {
+        out.push_str(&format!("  {name}: {data_type}\n"));
     }
-    let details = json!({ "name": info.name, "rows": info.rows, "columns": info.columns.len() });
+    let details = json!({ "rows": rows, "columns": columns.len() });
     Ok((out, details))
 }
 
 /// What is known about each column.
 fn profile_table(state: &AppState, arguments: &Value) -> Result<(String, Value), String> {
     let name = table_name(arguments)?;
-    let profile = state.engine.profile(&name).map_err(|e| e.to_string())?;
-    let mut out = format!("{name}\n");
+    let profile = engine_read(state, move |conn| engine::profile_on(conn, &name))?;
+    let mut out = String::new();
     for column in &profile {
         out.push_str(&format!(
             "  {} ({}): {} distinct, {:.0}% missing",
@@ -561,7 +667,7 @@ fn profile_table(state: &AppState, arguments: &Value) -> Result<(String, Value),
             out.push_str(&format!("      most common: {}\n", common.join(", ")));
         }
     }
-    let details = json!({ "name": name, "columns": profile.len() });
+    let details = json!({ "columns": profile.len() });
     Ok((out, details))
 }
 
@@ -569,10 +675,12 @@ fn profile_table(state: &AppState, arguments: &Value) -> Result<(String, Value),
 fn preview_table(state: &AppState, arguments: &Value) -> Result<(String, Value), String> {
     let name = table_name(arguments)?;
     let limit = arguments.get("limit").and_then(|v| v.as_u64()).unwrap_or(20).min(50) as usize;
-    let quoted = quote_name(&name);
-    let sql = format!("SELECT * FROM {quoted} LIMIT {limit}");
-    let text = run_query(state, &sql, limit)?;
-    let details = json!({ "name": name, "limit": limit });
+    let text = engine_read(state, move |conn| {
+        let table = engine::sql_on(conn, &name);
+        let (schema, batches) = engine::query_on(conn, &format!("SELECT * FROM {table} LIMIT {limit}"), &[])?;
+        Ok(rows_as_text(&schema, &batches, limit))
+    })?;
+    let details = json!({ "limit": limit });
     Ok((text, details))
 }
 
@@ -583,6 +691,7 @@ fn query(state: &AppState, arguments: &Value) -> Result<(String, Value), String>
         .and_then(|v| v.as_str())
         .ok_or("what should it run?")?
         .trim()
+        .trim_end_matches(';')
         .to_string();
     let limit = arguments
         .get("limit")
@@ -600,8 +709,11 @@ fn query(state: &AppState, arguments: &Value) -> Result<(String, Value), String>
         return Err("only SELECT and WITH statements can be run".to_string());
     }
 
-    let text = run_query(state, &sql, limit)?;
-    let details = json!({ "sql": sql, "limit": limit });
+    let text = engine_read(state, move |conn| {
+        let (schema, batches) = engine::query_on(conn, &sql, &[])?;
+        Ok(rows_as_text(&schema, &batches, limit))
+    })?;
+    let details = json!({ "limit": limit });
     Ok((text, details))
 }
 
@@ -656,10 +768,47 @@ fn read_file(state: &AppState, arguments: &Value) -> Result<(String, Value), Str
     Ok((text, details))
 }
 
+/// The notebooks in the project, and which one is in front.
+fn list_notebooks(state: &AppState) -> Result<(String, Value), String> {
+    let (open, active, project) = {
+        let ws = state.ws.lock().unwrap();
+        let open: Vec<(Option<String>, String)> = ws
+            .notebooks
+            .iter()
+            .map(|nb| (nb.path.as_ref().map(|p| p.to_string_lossy().to_string()), nb.name.clone()))
+            .collect();
+        (open, ws.active, ws.project.clone())
+    };
+    let mut out = String::new();
+    for (index, (path, name)) in open.iter().enumerate() {
+        out.push_str(&format!(
+            "  {name}{} — {}\n",
+            if index == active { " (open in front)" } else { " (open)" },
+            path.as_deref().unwrap_or("not saved yet"),
+        ));
+    }
+    if let Some(project) = project {
+        let closed: Vec<&String> = project
+            .notebooks
+            .iter()
+            .filter(|file| !open.iter().any(|(path, _)| path.as_deref().map(|p| p.ends_with(file.as_str())).unwrap_or(false)))
+            .collect();
+        if !closed.is_empty() {
+            out.push_str("Not open:\n");
+            for file in closed {
+                out.push_str(&format!("  {file}\n"));
+            }
+        }
+    }
+    let details = json!({ "open": open.len(), "active": active });
+    Ok((out, details))
+}
+
 // ---- Writing ----
 
 /// Adds a cell and puts the text in it.
 async fn add_cell(state: &Arc<AppState>, arguments: &Value) -> Result<(String, Value), String> {
+    refuse_while_running(state)?;
     let kind = match arguments.get("kind").and_then(|v| v.as_str()).unwrap_or("sql") {
         "sql" => CellKind::Sql,
         "python" => CellKind::Python,
@@ -687,6 +836,7 @@ async fn add_cell(state: &Arc<AppState>, arguments: &Value) -> Result<(String, V
 
 /// Replaces a cell's text.
 async fn update_cell(state: &Arc<AppState>, arguments: &Value) -> Result<(String, Value), String> {
+    refuse_while_running(state)?;
     let id = arguments.get("id").and_then(|v| v.as_str()).ok_or("which cell?")?;
     let source = arguments.get("source").and_then(|v| v.as_str()).ok_or("what should it say?")?;
     crate::commands::set_source(state, id, source).await?;
@@ -696,6 +846,7 @@ async fn update_cell(state: &Arc<AppState>, arguments: &Value) -> Result<(String
 
 /// Removes a cell.
 fn delete_cell(state: &Arc<AppState>, arguments: &Value) -> Result<(String, Value), String> {
+    refuse_while_running(state)?;
     let id = arguments.get("id").and_then(|v| v.as_str()).ok_or("which cell?")?;
     crate::commands::delete_cells(state, &[id.to_string()])?;
     state.emit();
@@ -704,6 +855,7 @@ fn delete_cell(state: &Arc<AppState>, arguments: &Value) -> Result<(String, Valu
 
 /// Renames the result of a SQL cell.
 fn rename_cell(state: &Arc<AppState>, arguments: &Value) -> Result<(String, Value), String> {
+    refuse_while_running(state)?;
     let id = arguments.get("id").and_then(|v| v.as_str()).ok_or("which cell?")?;
     let name = arguments.get("name").and_then(|v| v.as_str()).ok_or("what should it be called?")?;
     crate::commands::set_name(state, id, name)?;
@@ -713,6 +865,7 @@ fn rename_cell(state: &Arc<AppState>, arguments: &Value) -> Result<(String, Valu
 
 /// Puts a chart on a chart cell.
 fn set_chart(state: &Arc<AppState>, arguments: &Value) -> Result<(String, Value), String> {
+    refuse_while_running(state)?;
     let id = arguments.get("id").and_then(|v| v.as_str()).ok_or("which cell?")?;
     let spec = arguments.get("spec").cloned().ok_or("what should the chart be?")?;
     let chart: ChartSpec = serde_json::from_value(spec).map_err(|e| format!("that is not a chart: {e}"))?;
@@ -724,6 +877,7 @@ fn set_chart(state: &Arc<AppState>, arguments: &Value) -> Result<(String, Value)
 
 /// Adds a chart cell with its chart in it.
 fn add_chart(state: &Arc<AppState>, arguments: &Value) -> Result<(String, Value), String> {
+    refuse_while_running(state)?;
     let spec = chart_spec(arguments)?;
     check_chart(state, &spec)?;
     let after = arguments.get("after").and_then(|v| v.as_str());
@@ -783,6 +937,7 @@ async fn run_cells(state: &Arc<AppState>, arguments: &Value) -> Result<(String, 
 
 /// Writes a text file into the project folder.
 fn write_file(state: &Arc<AppState>, arguments: &Value) -> Result<(String, Value), String> {
+    refuse_while_running(state)?;
     let path = arguments.get("path").and_then(|v| v.as_str()).ok_or("where should it go?")?;
     let contents = arguments.get("contents").and_then(|v| v.as_str()).ok_or("what should it say?")?;
     let full = project_file(state, path)?;
@@ -794,7 +949,25 @@ fn write_file(state: &Arc<AppState>, arguments: &Value) -> Result<(String, Value
     Ok((format!("Wrote {path}."), details))
 }
 
+/// Opens another notebook in the project, or brings it forward.
+fn open_notebook(state: &Arc<AppState>, arguments: &Value) -> Result<(String, Value), String> {
+    refuse_while_running(state)?;
+    let path = arguments.get("path").and_then(|v| v.as_str()).ok_or("which notebook?")?;
+    let full = project_file(state, path)?;
+    crate::commands::open_notebook(state, &full)?;
+    state.emit();
+    Ok((format!("Opened {path}."), json!({ "path": path })))
+}
+
 // ---- Helpers ----
+
+/// A change to the notebook waits for the run in flight, rather than racing it.
+fn refuse_while_running(state: &AppState) -> Result<(), String> {
+    if state.ws.lock().unwrap().running {
+        return Err("the notebook is running a cell; wait for it to finish".to_string());
+    }
+    Ok(())
+}
 
 /// The name of a table, as the argument gives it.
 fn table_name(arguments: &Value) -> Result<String, String> {
@@ -813,14 +986,6 @@ fn kind_label(kind: CellKind) -> &'static str {
         CellKind::Markdown => "markdown",
         CellKind::Chart => "chart",
     }
-}
-
-/// A table name, quoted so that a name with a dot in it is still one name.
-fn quote_name(name: &str) -> String {
-    name.split('.')
-        .map(|part| format!("\"{}\"", part.replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(".")
 }
 
 /// The chart the arguments describe.
@@ -867,11 +1032,15 @@ fn check_chart(state: &AppState, spec: &ChartSpec) -> Result<(), String> {
         ));
     }
 
-    let info = state
-        .engine
-        .table_info(&spec.source)
-        .map_err(|_| format!("there is no table called {}", spec.source))?;
-    let columns: Vec<&str> = info.columns.iter().map(|column| column.name.as_str()).collect();
+    let source = spec.source.clone();
+    let info = engine_read(state, move |conn| {
+        let table = engine::sql_on(conn, &source);
+        let (schema, _) = engine::query_on(conn, &format!("SELECT * FROM {table} LIMIT 0"), &[])?;
+        let columns: Vec<String> = schema.fields().iter().map(|field| field.name().clone()).collect();
+        Ok(columns)
+    })
+    .map_err(|_| format!("there is no table called {}", spec.source))?;
+    let columns: Vec<&str> = info.iter().map(|name| name.as_str()).collect();
     if !columns.contains(&spec.x.as_str()) {
         return Err(format!(
             "{} has no column called {}; its columns are: {}",
@@ -918,25 +1087,32 @@ fn project_file(state: &AppState, path: &str) -> Result<std::path::PathBuf, Stri
     Ok(std::path::Path::new(&project.path).join(relative))
 }
 
-/// Runs a statement and brings the rows back as a table of text.
+/// Reads on the engine, without ever holding up the notebook or the turn.
 ///
-/// The statement runs on a thread, so that one which takes too long can be
-/// stopped rather than holding up the app.
-fn run_query(state: &AppState, sql: &str, limit: usize) -> Result<String, String> {
+/// The read waits a moment for the engine and gives up if the notebook is
+/// using it. A read that runs long is stopped, and only that read: the
+/// notebook's own queries are left alone.
+fn engine_read<T: Send + 'static>(
+    state: &AppState,
+    read: impl FnOnce(&Connection) -> engine::Result<T> + Send + 'static,
+) -> Result<T, String> {
     let engine = state.engine.clone();
-    let statement = sql.trim().trim_end_matches(';').to_string();
+    let slot = Arc::new(AssistantSlot::default());
+    let worker_slot = slot.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let result = engine.query(&statement, &[]).map_err(|e| e.to_string());
+        let result = engine.assistant(&worker_slot, READ_WAIT, read);
         let _ = tx.send(result);
     });
-    match rx.recv_timeout(QUERY_TIMEOUT) {
-        Ok(Ok((schema, batches))) => Ok(rows_as_text(&schema, &batches, limit)),
-        Ok(Err(error)) => Err(error),
+    match rx.recv_timeout(READ_LIMIT) {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(AssistantRead::Busy)) => {
+            Err("the notebook is busy with a query; try again when it has finished".to_string())
+        }
+        Ok(Err(AssistantRead::Failed(error))) => Err(error),
         Err(_) => {
-            // Stop the statement and let go of the engine.
-            state.engine.interrupt();
-            Err("that query took too long and was stopped".to_string())
+            state.engine.interrupt_assistant(&slot);
+            Err("that took too long and was stopped".to_string())
         }
     }
 }
@@ -1021,6 +1197,45 @@ mod tests {
     }
 
     #[test]
+    fn the_catalog_is_well_formed() {
+        let mut names = Vec::new();
+        for spec in all() {
+            assert!(!spec.name.is_empty(), "a tool needs a name");
+            assert!(!spec.description.is_empty(), "{} needs a description", spec.name);
+            let schema: Value = serde_json::from_str(spec.parameters).expect("the schema is JSON");
+            assert_eq!(schema["type"], "object", "{} takes an object", spec.name);
+            assert!(!names.contains(&spec.name), "{} is listed twice", spec.name);
+            names.push(spec.name);
+        }
+    }
+
+    #[test]
+    fn the_catalog_travels_as_json() {
+        let catalog = catalog();
+        assert_eq!(catalog.len(), all().len());
+        for entry in &catalog {
+            assert!(entry["name"].is_string());
+            assert!(entry["parameters"]["type"] == "object");
+        }
+    }
+
+    #[test]
+    fn a_tool_that_is_turned_off_is_not_offered() {
+        let catalog = catalog_without(&["write_file".to_string()]);
+        assert_eq!(catalog.len(), all().len() - 1);
+        assert!(!catalog.iter().any(|entry| entry["name"] == "write_file"));
+    }
+
+    #[test]
+    fn every_operation_is_permitted_by_default() {
+        for spec in all() {
+            assert!(needs_approval(spec, "ask-all"), "{} is not permitted", spec.name);
+            assert_eq!(needs_approval(spec, "allow"), false);
+            assert_eq!(needs_approval(spec, "ask-writes"), spec.writes);
+        }
+    }
+
+    #[test]
     fn a_chart_of_the_columns_that_are_there_is_allowed() {
         let state = state();
         check_chart(&state, &chart("region", Some("amount"), "sum")).expect("the chart is fine");
@@ -1058,39 +1273,51 @@ mod tests {
     }
 
     #[test]
-    fn the_catalog_is_well_formed() {
-        let mut names = Vec::new();
-        for spec in all() {
-            assert!(!spec.name.is_empty(), "a tool needs a name");
-            assert!(!spec.description.is_empty(), "{} needs a description", spec.name);
-            let schema: Value = serde_json::from_str(spec.parameters).expect("the schema is JSON");
-            assert_eq!(schema["type"], "object", "{} takes an object", spec.name);
-            assert!(!names.contains(&spec.name), "{} is listed twice", spec.name);
-            names.push(spec.name);
-        }
+    fn a_read_of_the_engine_brings_back_rows() {
+        let state = state();
+        let (text, _) = query(&state, &json!({ "sql": "SELECT region, amount FROM sales ORDER BY id" })).unwrap();
+        assert!(text.contains("North"), "{text}");
+        assert!(text.contains("10.5"), "{text}");
     }
 
     #[test]
-    fn the_catalog_travels_as_json() {
-        let catalog = catalog();
-        assert_eq!(catalog.len(), all().len());
-        for entry in &catalog {
-            assert!(entry["name"].is_string());
-            assert!(entry["parameters"]["type"] == "object");
-        }
+    fn a_statement_that_writes_is_refused() {
+        let state = state();
+        assert!(query(&state, &json!({ "sql": "DROP TABLE sales" })).unwrap_err().contains("only SELECT"));
+        assert!(query(&state, &json!({ "sql": "SELECT 1; SELECT 2" })).unwrap_err().contains("one statement"));
+        assert!(state.engine.table_info("sales").is_ok(), "the table is still there");
     }
 
     #[test]
-    fn every_operation_is_permitted_by_default() {
-        for spec in all() {
-            assert!(needs_approval(spec, "ask-all"), "{} is not permitted", spec.name);
-            assert_eq!(needs_approval(spec, "allow"), false);
-            assert_eq!(needs_approval(spec, "ask-writes"), spec.writes);
-        }
+    fn a_read_gives_up_rather_than_queue_behind_the_notebook() {
+        let state = state();
+        // Hold the engine the way a long cell would, until this test says otherwise.
+        let engine = state.engine.clone();
+        let (holding_tx, holding_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let guard = engine.hold_for_test();
+            holding_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            drop(guard);
+        });
+        holding_rx.recv().unwrap();
+
+        let error = describe_table(&state, &json!({ "name": "sales" })).unwrap_err();
+        assert!(error.contains("busy"), "{error}");
+
+        // Once the notebook is done, the same read works.
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(describe_table(&state, &json!({ "name": "sales" })).is_ok());
     }
 
     #[test]
-    fn a_name_with_a_dot_in_it_is_one_name() {
-        assert_eq!(quote_name("main.orders"), "\"main\".\"orders\"");
+    fn a_change_is_refused_while_the_notebook_runs() {
+        let state = state();
+        state.ws.lock().unwrap().running = true;
+        assert!(refuse_while_running(&state).unwrap_err().contains("running"));
+        state.ws.lock().unwrap().running = false;
+        assert!(refuse_while_running(&state).is_ok());
     }
 }

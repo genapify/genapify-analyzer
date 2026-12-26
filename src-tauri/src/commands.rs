@@ -229,7 +229,12 @@ pub fn project_open(app: AppHandle, state: S, path: String) -> Cmd<Opened> {
 
 #[tauri::command]
 pub fn notebook_open(state: S, path: String) -> Cmd<NotebookView> {
-    let path = PathBuf::from(path);
+    open_notebook(state.inner(), &PathBuf::from(path))
+}
+
+/// Opens a notebook, or brings it forward when it is already open.
+pub fn open_notebook(state: &AppState, path: &Path) -> Cmd<NotebookView> {
+    let path = path.to_path_buf();
     let mut ws = state.ws.lock().unwrap();
     if ws.running {
         return Err(BUSY.to_string());
@@ -1476,6 +1481,11 @@ pub fn auth_account_delete(app: AppHandle) -> Cmd<()> {
 
 // ---- The assistant ----
 
+/// The assistant's process, when the app has one.
+fn assistant(state: &AppState) -> Cmd<&Arc<agent::AgentSidecar>> {
+    state.agent.get().ok_or_else(|| "the assistant is not available".to_string())
+}
+
 /// What the pane needs to know about the assistant.
 #[tauri::command]
 pub fn agent_status(state: S) -> agent::AgentStatus {
@@ -1500,88 +1510,134 @@ pub fn agent_settings_set(app: AppHandle, state: S, settings: agent::AgentSettin
     settings
 }
 
+/// The keychain entry for the assistant's key, kept apart for each account.
+fn agent_key_entry(provider: &str) -> String {
+    agent::key_entry(accounts::current().map(|session| session.account.id).as_deref(), provider)
+}
+
 /// Stores the API key in the operating system's keychain.
 #[tauri::command]
 pub fn agent_key_set(provider: String, key: String) -> Cmd<()> {
-    agent::set_key(&provider, &key)
+    agent::set_key(&agent_key_entry(&provider), &key)
 }
 
 /// Forgets the API key.
 #[tauri::command]
 pub fn agent_key_delete(provider: String) -> Cmd<()> {
-    agent::delete_key(&provider)
+    agent::delete_key(&agent_key_entry(&provider))
 }
 
 /// Whether there is a key for a provider. The key itself never leaves the keychain.
 #[tauri::command]
 pub fn agent_key_has(provider: String) -> bool {
-    agent::has_key(&provider)
+    agent::has_key(&agent_key_entry(&provider))
+}
+
+/// The tools the assistant can use.
+#[tauri::command]
+pub fn agent_tools() -> Vec<serde_json::Value> {
+    agent_tools::describe()
+}
+
+/// Which tools are turned off for the project that is open.
+#[tauri::command]
+pub fn agent_policy_get(state: S) -> agent::AgentPolicy {
+    state.agent.get().map(|agent| agent.policy()).unwrap_or_default()
+}
+
+/// Turns tools on or off for the project that is open.
+#[tauri::command]
+pub fn agent_policy_set(state: S, policy: agent::AgentPolicy) -> Cmd<agent::AgentPolicy> {
+    let agent = assistant(&state)?;
+    agent.set_policy(policy)?;
+    Ok(agent.policy())
 }
 
 /// Sends a message to the assistant and returns the id of the turn.
 #[tauri::command]
 pub fn agent_prompt(app: AppHandle, state: S, text: String, attachments: Vec<agent::AgentAttachment>) -> Cmd<String> {
-    let Some(agent) = state.agent.get() else {
-        return Err("the assistant is not available".to_string());
-    };
-    ensure_agent(&app, &state, agent)?;
-    let settings = agent_settings_get(app.clone());
-    let key = agent::get_key(&settings.provider);
-    agent.set_permission(&settings.permission);
-    agent.configure(&settings, key)?;
-    agent.send_catalogue()?;
+    let agent = assistant(&state)?;
+    prepare(&app, agent)?;
     let request_id = uuid::Uuid::new_v4().to_string();
     let context = agent_tools::context_block(&state, &attachments);
     agent.prompt(&request_id, &text, &context)?;
     Ok(request_id)
 }
 
-/// The user's answer to a write that is waiting for approval.
+/// The user's answer to an operation that is waiting for permission.
 #[tauri::command]
 pub async fn agent_approve(state: S<'_>, call_id: String, approved: bool) -> Cmd<()> {
-    let Some(agent) = state.agent.get() else {
-        return Err("the assistant is not available".to_string());
-    };
-    agent.approve(&call_id, approved).await
+    assistant(&state)?.approve(&call_id, approved).await
+}
+
+/// The user's answer to a question.
+#[tauri::command]
+pub async fn agent_answer(state: S<'_>, call_id: String, text: String) -> Cmd<()> {
+    assistant(&state)?.answer(&call_id, &text).await
 }
 
 /// Stops the turn in flight.
 #[tauri::command]
 pub fn agent_abort(state: S) -> Cmd<()> {
-    let Some(agent) = state.agent.get() else {
-        return Err("the assistant is not available".to_string());
-    };
-    agent.abort()
+    assistant(&state)?.abort()
 }
 
 /// Interrupts the turn with a new instruction.
 #[tauri::command]
 pub fn agent_steer(state: S, text: String) -> Cmd<()> {
-    let Some(agent) = state.agent.get() else {
-        return Err("the assistant is not available".to_string());
-    };
-    agent.steer(&text)
+    assistant(&state)?.steer(&text)
 }
 
-/// Clears the conversation.
+/// The conversations that were had in the project that is open, newest first.
 #[tauri::command]
-pub fn agent_reset(state: S) -> Cmd<()> {
-    let Some(agent) = state.agent.get() else {
-        return Err("the assistant is not available".to_string());
-    };
-    agent.reset()
+pub fn agent_sessions(state: S) -> Vec<agent::AgentSession> {
+    state.agent.get().map(|agent| agent.sessions()).unwrap_or_default()
 }
 
-/// Starts the assistant if it is not already running.
-fn ensure_agent(app: &AppHandle, state: &AppState, agent: &Arc<agent::AgentSidecar>) -> Result<(), String> {
-    if agent.status().state == "online" {
-        return Ok(());
+/// Opens a conversation the assistant had before.
+#[tauri::command]
+pub fn agent_session_open(app: AppHandle, state: S, id: String) -> Cmd<()> {
+    let agent = assistant(&state)?;
+    prepare(&app, agent)?;
+    agent.open_session(&id)
+}
+
+/// Starts a new conversation.
+#[tauri::command]
+pub fn agent_session_new(state: S) -> Cmd<()> {
+    if let Some(agent) = state.agent.get() {
+        agent.new_session()?;
     }
-    let script = agent::script_path().ok_or(
-        "the assistant's program is missing. Build it with `pnpm --filter analyzer-agent build`.".to_string(),
-    )?;
-    agent.start(&script, &agent::node_path())?;
-    agent_events::emit_status(serde_json::to_value(agent.status()).unwrap_or_default());
-    let _ = (app, state);
+    agent_events::emit_session("", &[]);
     Ok(())
+}
+
+/// Forgets a conversation.
+#[tauri::command]
+pub fn agent_session_delete(state: S, id: String) -> Cmd<()> {
+    assistant(&state)?.delete_session(&id)
+}
+
+/// Starts the assistant, points it at the model, and tells it what it may use.
+fn prepare(app: &AppHandle, agent: &Arc<agent::AgentSidecar>) -> Result<(), String> {
+    let was_online = agent.status().state == "online";
+    if !was_online {
+        let script = agent::script_path().ok_or(
+            "the assistant's program is missing. Build it with `pnpm --filter analyzer-agent build`.".to_string(),
+        )?;
+        agent.start(&script, &agent::node_path())?;
+        agent_events::emit_status(&agent.status());
+    }
+    let settings = agent_settings_get(app.clone());
+    agent.set_permission(&settings.permission);
+    agent.use_project()?;
+    agent.configure(&settings, agent::get_key(&agent_key_entry(&settings.provider)))?;
+    // A sidecar that has just been started remembers nothing. It picks up the
+    // conversation that was in use, so that a restart does not lose the thread.
+    if !was_online {
+        if let Some(id) = agent.current_session() {
+            let _ = agent.open_session(&id);
+        }
+    }
+    agent.send_catalogue()
 }

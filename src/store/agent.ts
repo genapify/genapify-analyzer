@@ -1,22 +1,40 @@
-// The assistant's state: the conversation, the tools it is running, and the
-// writes that are waiting for the user.
+// The assistant's state: the conversation, the tools it is running, what it is
+// waiting for the user to answer, and the conversations that were had before.
 
 import { create } from 'zustand';
 
-import { api } from '../lib/ipc';
-import type { AgentApproval, AgentAttachment, AgentMessage, AgentSettings, AgentStatus, AgentToolCall } from '../lib/types';
+import { agentApi } from '../lib/agent-ipc';
+import type {
+  AgentApproval,
+  AgentAttachment,
+  AgentMessage,
+  AgentPolicy,
+  AgentQuestion,
+  AgentSession,
+  AgentSettings,
+  AgentStatus,
+  AgentToolCall,
+} from '../lib/types';
 
 interface AgentState {
   status: AgentStatus | null;
   settings: AgentSettings | null;
+  /** Which tools are turned off for the project that is open. */
+  policy: AgentPolicy;
+  /** The conversations had in this project, newest first. */
+  sessions: AgentSession[];
+  /** The conversation in use, when one has been started. */
+  sessionId: string | null;
   messages: AgentMessage[];
   /** The tools running now, newest last. */
   tools: AgentToolCall[];
-  /** The write waiting for the user, if there is one. */
-  approval: AgentApproval | null;
+  /** The operations waiting for the user, in the order they were asked for. */
+  approvals: AgentApproval[];
+  /** The questions waiting for the user, in the order they were asked. */
+  questions: AgentQuestion[];
   /** What the user has typed but not sent. */
   draft: string;
-  /** What the user pointed at: cells, a table, the notebook. */
+  /** What the user pointed at: cells, a table, a file, the notebook. */
   attached: AgentAttachment[];
   /** Whether a turn is in flight. */
   busy: boolean;
@@ -24,74 +42,103 @@ interface AgentState {
   init: () => Promise<void>;
   listen: () => Promise<() => void>;
   send: (text?: string) => Promise<void>;
-  stop: () => Promise<void>;
   steer: (text: string) => Promise<void>;
+  stop: () => Promise<void>;
   approve: (approved: boolean) => Promise<void>;
+  answer: (text: string) => Promise<void>;
   setDraft: (text: string) => void;
   attach: (item: AgentAttachment) => void;
   detach: (id: string) => void;
   clearAttachments: () => void;
-  reset: () => Promise<void>;
+  refreshSessions: () => Promise<void>;
+  newSession: () => Promise<void>;
+  openSession: (id: string) => Promise<void>;
+  deleteSession: (id: string) => Promise<void>;
   saveSettings: (settings: AgentSettings) => Promise<void>;
   setKey: (provider: string, key: string) => Promise<void>;
   hasKey: () => Promise<boolean>;
+  savePolicy: (policy: AgentPolicy) => Promise<void>;
 }
 
 let nextId = 0;
 const id = () => `m${++nextId}`;
 
+/** A message as the pane shows it. */
+function shown(role: string, text: string): AgentMessage {
+  return { id: id(), role: role === 'user' ? 'user' : 'assistant', text };
+}
+
 export const useAgent = create<AgentState>()((set, get) => ({
   status: null,
   settings: null,
+  policy: { disabled: [] },
+  sessions: [],
+  sessionId: null,
   messages: [],
   tools: [],
-  approval: null,
+  approvals: [],
+  questions: [],
   draft: '',
   attached: [],
   busy: false,
 
   init: async () => {
-    const [status, settings] = await Promise.all([api.agentStatus(), api.agentSettings()]);
-    set({ status, settings });
+    const [status, settings, policy, sessions] = await Promise.all([
+      agentApi.status(),
+      agentApi.settings(),
+      agentApi.policy(),
+      agentApi.sessions(),
+    ]);
+    set({ status, settings, policy, sessions });
+    // Pick up where the user left off.
+    if (sessions.length > 0) await get().openSession(sessions[0].id);
   },
 
   listen: async () => {
     const offs = await Promise.all([
-      api.onAgentDelta(({ requestId, text }) => {
+      agentApi.onDelta(({ text }) => {
         const messages = get().messages;
         const last = messages[messages.length - 1];
-        if (last && last.role === 'assistant' && last.id === requestId) {
+        if (last && last.role === 'assistant' && last.streaming) {
           set({ messages: [...messages.slice(0, -1), { ...last, text: last.text + text }] });
         } else {
-          set({ messages: [...messages, { id: requestId, role: 'assistant', text }] });
+          // The assistant is writing again: after a tool, or after being steered.
+          set({ messages: [...messages, { id: id(), role: 'assistant', text, streaming: true }] });
         }
       }),
-      api.onAgentDone(({ requestId }) => {
-        set({ busy: false, tools: [] });
-        const messages = get().messages;
-        const last = messages[messages.length - 1];
-        // A turn that ended with nothing said still deserves a place in the
-        // conversation, so the user can see that it happened.
-        if (!last || last.id !== requestId) {
-          set({ messages: [...messages, { id: requestId, role: 'assistant', text: '' }] });
-        }
+      agentApi.onDone(() => {
+        set({
+          busy: false,
+          tools: [],
+          messages: get().messages.map((message) => (message.streaming ? { ...message, streaming: false } : message)),
+        });
+        void get().refreshSessions();
       }),
-      api.onAgentError(({ requestId, message }) => {
-        set({ busy: false, tools: [], messages: [...get().messages, { id: `${requestId}-e`, role: 'error', text: message }] });
+      agentApi.onError(({ message, kind }) => {
+        set({
+          busy: false,
+          tools: [],
+          approvals: [],
+          questions: [],
+          messages: [...get().messages, { id: id(), role: 'error', text: message, kind }],
+        });
       }),
-      api.onAgentApproval((approval) => {
-        set({ approval });
-      }),
-      api.onAgentTool((tool) => {
-        const tools = get().tools.filter((t) => t.callId !== tool.callId);
+      agentApi.onApproval((approval) => set({ approvals: [...get().approvals, approval] })),
+      agentApi.onQuestion((question) => set({ questions: [...get().questions, question] })),
+      agentApi.onTool((tool) => {
+        const tools = get().tools.filter((running) => running.callId !== tool.callId);
         if (tool.status === 'running') {
           set({ tools: [...tools, { callId: tool.callId, name: tool.name, status: tool.status }] });
         } else {
           set({ tools });
         }
       }),
-      api.onAgentStatus((status) => {
+      agentApi.onStatus((status) => {
         set({ status });
+        if (status.state !== 'online') set({ busy: false, approvals: [], questions: [] });
+      }),
+      agentApi.onSession(({ id: sessionId, messages }) => {
+        set({ sessionId: sessionId || null, messages: messages.map((message) => shown(message.role, message.text)) });
       }),
     ]);
     return () => offs.forEach((off) => off());
@@ -101,37 +148,54 @@ export const useAgent = create<AgentState>()((set, get) => ({
     const state = get();
     const body = (text ?? state.draft).trim();
     if (!body || state.busy) return;
-    const user: AgentMessage = { id: id(), role: 'user', text: body };
     set({
-      messages: [...state.messages, user],
+      messages: [...state.messages, { id: id(), role: 'user', text: body }],
       draft: '',
       attached: [],
       busy: true,
       tools: [],
-      approval: null,
+      approvals: [],
+      questions: [],
     });
     try {
-      await api.agentPrompt(body, state.attached);
+      await agentApi.prompt(body, state.attached);
     } catch (error) {
-      set({ busy: false, messages: [...get().messages, { id: id(), role: 'error', text: String(error) }] });
+      set({ busy: false, messages: [...get().messages, { id: id(), role: 'error', text: String(error), kind: 'unknown' }] });
+    }
+  },
+
+  steer: async (text) => {
+    const body = text.trim();
+    if (!body || !get().busy) return;
+    set({ draft: '', messages: [...get().messages, { id: id(), role: 'user', text: body, steered: true }] });
+    try {
+      await agentApi.steer(body);
+    } catch (error) {
+      set({ messages: [...get().messages, { id: id(), role: 'error', text: String(error), kind: 'unknown' }] });
     }
   },
 
   stop: async () => {
-    await api.agentAbort();
+    await agentApi.abort();
     set({ busy: false });
   },
 
-  steer: async (text) => {
-    await api.agentSteer(text);
-    set({ draft: '' });
+  approve: async (approved) => {
+    // The one the user is looking at is the first one asked for.
+    const [approval, ...rest] = get().approvals;
+    if (!approval) return;
+    set({ approvals: rest });
+    await agentApi.approve(approval.callId, approved);
   },
 
-  approve: async (approved) => {
-    const approval = get().approval;
-    if (!approval) return;
-    set({ approval: null });
-    await api.agentApprove(approval.callId, approved);
+  answer: async (text) => {
+    const [question, ...rest] = get().questions;
+    if (!question) return;
+    set({ questions: rest });
+    if (text.trim()) {
+      set({ messages: [...get().messages, { id: id(), role: 'user', text: text.trim(), steered: true }] });
+    }
+    await agentApi.answer(question.callId, text);
   },
 
   setDraft: (draft) => set({ draft }),
@@ -146,22 +210,38 @@ export const useAgent = create<AgentState>()((set, get) => ({
 
   clearAttachments: () => set({ attached: [] }),
 
-  reset: async () => {
-    await api.agentReset();
-    set({ messages: [], tools: [], approval: null, busy: false });
+  refreshSessions: async () => {
+    set({ sessions: await agentApi.sessions() });
+  },
+
+  newSession: async () => {
+    set({ messages: [], sessionId: null, tools: [], approvals: [], questions: [], busy: false });
+    await agentApi.newSession();
+  },
+
+  openSession: async (sessionId) => {
+    set({ messages: [], tools: [], approvals: [], questions: [], busy: false });
+    await agentApi.openSession(sessionId);
+  },
+
+  deleteSession: async (sessionId) => {
+    await agentApi.deleteSession(sessionId);
+    await get().refreshSessions();
   },
 
   saveSettings: async (settings) => {
-    const saved = await api.setAgentSettings(settings);
-    set({ settings: saved });
+    set({ settings: await agentApi.saveSettings(settings) });
   },
 
   setKey: async (provider, key) => {
-    await api.setAgentKey(provider, key);
+    await agentApi.setKey(provider, key);
   },
 
   hasKey: async () => {
-    const provider = get().settings?.provider ?? 'anthropic';
-    return api.agentKeyHas(provider);
+    return agentApi.hasKey(get().settings?.provider ?? 'anthropic');
+  },
+
+  savePolicy: async (policy) => {
+    set({ policy: await agentApi.savePolicy(policy) });
   },
 }));

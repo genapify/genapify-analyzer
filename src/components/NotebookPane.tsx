@@ -2,7 +2,7 @@ import { Fragment, useState } from 'react';
 import { ArrowDown, ArrowUp, Plus, X } from 'lucide-react';
 
 import * as actions from '../lib/actions';
-import { ask, cellsAttachment } from '../lib/ask';
+import { ask, cellsAttachment, notebookAttachment } from '../lib/ask';
 import { api } from '../lib/ipc';
 import { KIND_LABEL, type CellKind } from '../lib/types';
 import { useCellDrag } from '../lib/useCellDrag';
@@ -115,6 +115,9 @@ export function NotebookPane() {
                 Add {KIND_LABEL[kind]}
               </button>
             ))}
+            <button type="button" className="link" onClick={() => ask(notebookAttachment(), 'What can I do with this data?')}>
+              Or ask about this project
+            </button>
           </div>
         ) : (
           <>

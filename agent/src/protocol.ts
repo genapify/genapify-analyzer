@@ -8,6 +8,8 @@ export interface ToolSpec {
   name: string;
   label: string;
   description: string;
+  /** Whether it changes the notebook, the files or what the app has open. */
+  writes?: boolean;
   parameters: Record<string, unknown>;
 }
 
@@ -27,7 +29,12 @@ export type ToSidecar =
       /** The key for this turn, or null to talk to the provider without one. */
       apiKey: string | null;
       thinkingLevel: string;
+      /** Where this project's conversations are kept, or null to keep none. */
+      sessionsDir: string | null;
+      cwd: string | null;
     }
+  | { type: "session"; action: "open"; id: string }
+  | { type: "session"; action: "new" }
   | { type: "catalogue"; tools: ToolSpec[] }
   | {
       type: "prompt";
@@ -50,7 +57,9 @@ export type ToSidecar =
   | { type: "reset" };
 
 export type FromSidecar =
-  | { type: "ready"; version: string; node: string; models: ModelInfo[] }
+  | { type: "ready"; version: string; node: string; models: ModelInfo[]; env: string[] }
+  /** The sidecar is alive. Silence for too long means it is stuck. */
+  | { type: "ping" }
   | { type: "delta"; requestId: string; text: string }
   | {
       type: "tool_call";
@@ -60,4 +69,6 @@ export type FromSidecar =
       arguments: Record<string, unknown>;
     }
   | { type: "done"; requestId: string }
-  | { type: "error"; requestId: string; message: string };
+  | { type: "error"; requestId: string; message: string; kind: string }
+  /** The conversation in use, and what was said in it. */
+  | { type: "session"; id: string; messages: { role: string; text: string }[] };

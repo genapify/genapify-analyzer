@@ -9,7 +9,11 @@
 // including anything pi or a dependency prints — goes to stderr, so a stray
 // log line cannot corrupt the stream.
 
-import { AgentHarness, InMemorySessionStorage, Session } from "@earendil-works/pi-agent-core";
+import { randomUUID } from "node:crypto";
+import * as fsp from "node:fs/promises";
+import * as path from "node:path";
+
+import { AgentHarness, FileError, InMemorySessionStorage, JsonlSessionStorage, Session } from "@earendil-works/pi-agent-core";
 import type { AgentHarnessTool } from "@earendil-works/pi-agent-core";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall, Type } from "@earendil-works/pi-ai";
 import type { Model, ThinkingLevel } from "@earendil-works/pi-ai";
@@ -55,6 +59,10 @@ let modelId = DEFAULT_MODEL_ID;
 let thinkingLevel: ThinkingLevel = "medium";
 let toolSpecs: ToolSpec[] = [];
 let session = new Session(new InMemorySessionStorage());
+let sessionId: string | null = null;
+/** Where this project's conversations are kept. Null keeps them in memory only. */
+let sessionsDir: string | null = null;
+let cwd = process.cwd();
 let harness: AgentHarness | null = null;
 let activeRequestId: string | null = null;
 
@@ -77,6 +85,8 @@ function buildTools(specs: ToolSpec[]): AgentHarnessTool<undefined>[] {
     // The schema comes from the backend as JSON Schema. Rust validates the
     // arguments against the same schema before it runs anything.
     parameters: Type.Unsafe(spec.parameters as never),
+    // The notebook is changed one operation at a time, in the order asked for.
+    executionMode: spec.writes ? ("sequential" as const) : undefined,
     execute: async (toolCallId: string, params: unknown) => {
       const requestId = activeRequestId ?? "";
       const result = await callBackend({ type: "tool_call", requestId, callId: toolCallId, name: spec.name, arguments: (params ?? {}) as Record<string, unknown> });
@@ -110,6 +120,8 @@ function callBackend(message: Extract<FromSidecar, { type: "tool_call" }>): Prom
 interface FauxStep {
   tool?: { name: string; arguments?: Record<string, unknown> };
   text?: string;
+  /** What the provider says went wrong. */
+  error?: string;
 }
 
 const fauxScript: FauxStep[] | null = (() => {
@@ -125,6 +137,9 @@ const fauxScript: FauxStep[] | null = (() => {
 
 function fauxResponses(steps: FauxStep[]) {
   return steps.map((step, index) => {
+    if (step.error) {
+      return fauxAssistantMessage([], { stopReason: "error", errorMessage: step.error });
+    }
     if (step.tool) {
       return fauxAssistantMessage(fauxToolCall(step.tool.name, step.tool.arguments ?? {}, { id: `call-${index + 1}` }), {
         stopReason: "toolUse",
@@ -142,7 +157,9 @@ function ensureHarness(): AgentHarness {
   models.clearProviders();
 
   if (fauxScript) {
-    const faux = fauxProvider({ models: [{ id: "faux-1", name: "Faux" }] });
+    // ANALYZER_AGENT_FAUX_TPS slows the script down, for tests that need a turn to last.
+    const tokensPerSecond = Number(process.env.ANALYZER_AGENT_FAUX_TPS) || undefined;
+    const faux = fauxProvider({ models: [{ id: "faux-1", name: "Faux" }], tokensPerSecond });
     faux.setResponses(fauxResponses(fauxScript));
     models.setProvider(faux.provider);
     model = faux.getModel();
@@ -164,18 +181,154 @@ function ensureHarness(): AgentHarness {
   });
 
   harness.subscribe((event) => {
-    if (event.type !== "message_update") return;
-    if (event.assistantMessageEvent.type !== "text_delta") return;
-    send({ type: "delta", requestId: activeRequestId ?? "", text: event.assistantMessageEvent.delta });
+    if (event.type === "message_update") {
+      if (event.assistantMessageEvent.type === "text_delta") {
+        send({ type: "delta", requestId: activeRequestId ?? "", text: event.assistantMessageEvent.delta });
+      }
+      return;
+    }
+    if (event.type === "message_end") {
+      const message = event.message;
+      if (message.role === "assistant" && message.stopReason === "error") {
+        // pi puts a provider failure in the message rather than throwing, so this
+        // is where a turn that went wrong is found.
+        const { kind, message: text } = classify(message.errorMessage ?? "the model could not answer");
+        send({ type: "error", requestId: activeRequestId ?? "", message: text, kind });
+      }
+    }
   });
 
   return harness;
+}
+
+/** What went wrong, in words, and what kind of thing it was. */
+function classify(text: string): { kind: string; message: string } {
+  const t = text.toLowerCase();
+  if (t.includes("401") || t.includes("authentication") || t.includes("unauthorized") || t.includes("api key") || t.includes("x-api-key")) {
+    return { kind: "auth", message: "The provider did not accept the API key. Check the key in the assistant's settings." };
+  }
+  if (t.includes("429") || t.includes("rate limit") || t.includes("rate_limit")) {
+    return { kind: "rate_limit", message: "The provider is limiting requests. Wait a moment and try again." };
+  }
+  if (t.includes("credit") || t.includes("quota") || t.includes("billing") || t.includes("insufficient")) {
+    return { kind: "quota", message: "The account has no credit left for this model. Check the provider's billing." };
+  }
+  if (t.includes("529") || t.includes("503") || t.includes("overloaded")) {
+    return { kind: "overloaded", message: "The provider is busy. Try again in a moment." };
+  }
+  if (t.includes("fetch failed") || t.includes("econnrefused") || t.includes("enotfound") || t.includes("etimedout") || t.includes("timeout") || t.includes("network")) {
+    return { kind: "network", message: "The provider could not be reached. Check the connection and try again." };
+  }
+  return { kind: "unknown", message: text };
 }
 
 function resetHarness(): void {
   harness = null;
   session = new Session(new InMemorySessionStorage());
 }
+
+/** Throws the conversation away, keeping nothing. */
+function newSession(): void {
+  resetHarness();
+  sessionId = null;
+}
+
+/** Opens a conversation that was had before, and says what was said in it. */
+async function openSession(id: string): Promise<void> {
+  if (!sessionsDir) throw new Error("this project keeps no conversations");
+  if (!/^[A-Za-z0-9-]+$/.test(id)) throw new Error("that is not a conversation id");
+  const storage = await JsonlSessionStorage.open(nodeFs, path.join(sessionsDir, `${id}.jsonl`));
+  session = new Session(storage);
+  sessionId = id;
+  harness = null;
+  const context = await session.buildContext();
+  send({ type: "session", id, messages: displayMessages(context.messages) });
+}
+
+/** Makes sure there is a conversation to hold this turn. */
+async function ensureSession(): Promise<void> {
+  if (sessionId || !sessionsDir) return;
+  const id = randomUUID();
+  await fsp.mkdir(sessionsDir, { recursive: true });
+  const storage = await JsonlSessionStorage.create(nodeFs, path.join(sessionsDir, `${id}.jsonl`), { cwd, sessionId: id });
+  session = new Session(storage);
+  sessionId = id;
+  harness = null;
+  send({ type: "session", id, messages: [] });
+}
+
+/** What was said, as the pane shows it. */
+function displayMessages(messages: { role: string; content?: unknown }[]): { role: string; text: string }[] {
+  const out: { role: string; text: string }[] = [];
+  for (const message of messages) {
+    if (message.role !== "user" && message.role !== "assistant") continue;
+    const text = textOf(message.content);
+    if (!text) continue;
+    out.push({ role: message.role, text: message.role === "user" ? stripContext(text) : text });
+  }
+  return out;
+}
+
+/** The text of a message, whatever shape its content came in. */
+function textOf(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((block: { type?: string }) => block?.type === "text")
+    .map((block: { text?: string }) => block.text ?? "")
+    .join("");
+}
+
+/** The state of the app went with the message; it is not part of what the user said. */
+function stripContext(text: string): string {
+  const at = text.indexOf(`\n\n<${CONTEXT_HEADER}>`);
+  return at < 0 ? text : text.slice(0, at);
+}
+
+// The filesystem the sessions are kept on. pi's session storage takes this
+// rather than reaching for the disk itself, and it only ever reads and writes
+// inside the folder the backend named.
+type FsResult<T> = { ok: true; value: T } | { ok: false; error: FileError };
+
+function fsFailure(error: unknown, filePath: string): { ok: false; error: FileError } {
+  const code = (error as NodeJS.ErrnoException)?.code;
+  const kind = code === "ENOENT" ? "not_found" : code === "EACCES" || code === "EPERM" ? "permission_denied" : "unknown";
+  return { ok: false, error: new FileError(kind, String(error), filePath) };
+}
+
+const nodeFs = {
+  async readTextFile(filePath: string): Promise<FsResult<string>> {
+    try {
+      return { ok: true, value: await fsp.readFile(filePath, "utf8") };
+    } catch (error) {
+      return fsFailure(error, filePath);
+    }
+  },
+  async readTextLines(filePath: string, options?: { maxLines?: number }): Promise<FsResult<string[]>> {
+    try {
+      const lines = (await fsp.readFile(filePath, "utf8")).split("\n").filter((line) => line.trim());
+      return { ok: true, value: options?.maxLines ? lines.slice(0, options.maxLines) : lines };
+    } catch (error) {
+      return fsFailure(error, filePath);
+    }
+  },
+  async writeFile(filePath: string, content: string): Promise<FsResult<void>> {
+    try {
+      await fsp.writeFile(filePath, content);
+      return { ok: true, value: undefined };
+    } catch (error) {
+      return fsFailure(error, filePath);
+    }
+  },
+  async appendFile(filePath: string, content: string): Promise<FsResult<void>> {
+    try {
+      await fsp.appendFile(filePath, content);
+      return { ok: true, value: undefined };
+    } catch (error) {
+      return fsFailure(error, filePath);
+    }
+  },
+};
 
 // ---------------------------------------------------------------------------
 // Messages
@@ -184,20 +337,30 @@ function resetHarness(): void {
 async function handle(message: ToSidecar): Promise<void> {
   switch (message.type) {
     case "configure": {
-      // The key is read when the request goes out, so a new key does not need
-      // a new harness. A different model does: the conversation is about the
-      // old one, and starting again is the honest thing to do.
+      // The key is read when the request goes out, so a new key changes nothing
+      // here. A different model does: the harness is built again for the next
+      // turn, with that model, over the same conversation.
       apiKey = message.apiKey;
       const level = (message.thinkingLevel as ThinkingLevel) ?? "medium";
       const modelChanged = message.model !== modelId || message.provider !== provider;
       modelId = message.model;
       provider = message.provider;
+      sessionsDir = message.sessionsDir;
+      if (message.cwd) cwd = message.cwd;
       if (modelChanged) {
-        resetHarness();
+        harness = null;
       } else if (harness && level !== thinkingLevel) {
         await harness.setThinkingLevel(level);
       }
       thinkingLevel = level;
+      return;
+    }
+    case "session": {
+      if (message.action === "new") {
+        newSession();
+      } else {
+        await openSession(message.id);
+      }
       return;
     }
     case "catalogue": {
@@ -214,10 +377,16 @@ async function handle(message: ToSidecar): Promise<void> {
         ? `${message.text}\n\n<${CONTEXT_HEADER}>\n${message.context}\n</${CONTEXT_HEADER}>`
         : message.text;
       try {
+        await ensureSession();
         await ensureHarness().prompt(text);
         send({ type: "done", requestId: message.requestId });
       } catch (error) {
-        send({ type: "error", requestId: message.requestId, message: error instanceof Error ? error.message : String(error) });
+        send({
+          type: "error",
+          requestId: message.requestId,
+          message: error instanceof Error ? error.message : String(error),
+          kind: "unknown",
+        });
       } finally {
         activeRequestId = null;
       }
@@ -240,7 +409,7 @@ async function handle(message: ToSidecar): Promise<void> {
       return;
     }
     case "reset": {
-      resetHarness();
+      newSession();
       return;
     }
   }
@@ -275,6 +444,7 @@ process.stdin.on("data", (chunk: string) => {
         type: "error",
         requestId: activeRequestId ?? "",
         message: error instanceof Error ? error.message : String(error),
+        kind: "unknown",
       });
     });
   }
@@ -291,9 +461,14 @@ process.stdin.on("end", () => {
 // Ready
 // ---------------------------------------------------------------------------
 
+// A sidecar whose loop is stuck stops saying so, and the backend stops it.
+const heartbeat = setInterval(() => send({ type: "ping" }), 5_000);
+heartbeat.unref();
+
 send({
   type: "ready",
   version: "0.1.0",
   node: process.version,
   models: MODELS.map(modelInfo),
+  env: Object.keys(process.env).sort(),
 });

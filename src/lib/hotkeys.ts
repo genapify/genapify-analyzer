@@ -3,6 +3,7 @@
 import { useEffect } from 'react';
 
 import * as actions from './actions';
+import { ask, cellAttachment, cellQuestion } from './ask';
 import { useDialog } from './dialog';
 import { hasUnsentText } from './useDraft';
 import { useApp } from '../store/app';
@@ -52,6 +53,12 @@ export function useHotkeys(): void {
           run = () => s.openFind();
         } else if (key === 'g' && s.find.open) {
           run = () => s.stepFind(e.shiftKey ? -1 : 1);
+        } else if (key === 'a' && e.shiftKey) {
+          // The cell the pointer is over, or the one being worked in.
+          const cells = s.nb?.cells ?? [];
+          const under = cellOf(e.target) ?? s.activeCell;
+          const index = cells.findIndex((c) => c.id === under);
+          if (index >= 0) run = () => ask(cellAttachment(cells[index], index), cellQuestion(cells[index]));
         } else if (key === '/') {
           run = () => dialogs.showShortcuts();
         } else if (key === '.') {

@@ -101,25 +101,32 @@ export default function App() {
   }, [accountId]);
 
   // The assistant listens for its own events, and knows what it can talk to.
+  // Its conversations belong to the account, so it starts again when that changes.
   useEffect(() => {
+    if (!accountId) return;
     // StrictMode runs this twice, so the listeners that arrive after the effect
     // was cancelled have to be stopped, not left behind.
     let cancelled = false;
     let off: (() => void) | undefined;
     void useAgent
       .getState()
-      .init()
-      .then(() => useAgent.getState().listen())
-      .then((stop) => {
-        if (cancelled) stop();
-        else off = stop;
+      .listen()
+      .then(async (stop) => {
+        if (cancelled) {
+          stop();
+          return;
+        }
+        off = stop;
+        // Listening comes first: starting up opens the last conversation, and
+        // what it says about that has to be heard.
+        await useAgent.getState().init();
       })
       .catch(() => undefined);
     return () => {
       cancelled = true;
       off?.();
     };
-  }, []);
+  }, [accountId]);
 
   // Put back the column widths from the last session.
   useEffect(() => {

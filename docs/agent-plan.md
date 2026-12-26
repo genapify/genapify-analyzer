@@ -452,8 +452,16 @@ already exist (`table_info`, `table_profile`, `table_fetch`). `query` is new
 | `write_file` | `path`, `contents` | exports a result to a file in the project |
 
 The read tools are `list_context`, `describe_table`, `profile_table`,
-`preview_table`, `query`, `read_cell`, `list_files` and `read_file`. Sixteen in
-all. `query` takes only `SELECT` and `WITH`, one statement at a time, capped
+`preview_table`, `query`, `read_cell`, `list_files`, `read_file`,
+`list_notebooks` and `ask_user`. Nineteen in all.
+
+`ask_user` is not an operation on the app: it puts a question to the user and
+waits for the answer, whatever the permission mode says.
+
+The assistant's reads of the engine wait two seconds for it and are stopped
+after fifteen. Neither the notebook nor the turn waits on the other, and
+stopping the assistant's read cannot stop the notebook's query: the engine
+knows whose read is on the connection. `query` takes only `SELECT` and `WITH`, one statement at a time, capped
 at 200 rows, and stopped after ten seconds.
 
 Every one of these routes through the existing `commands.rs` functions, so the
@@ -975,6 +983,8 @@ without creating anything.)
 
 ### Phase 5 — Context and ergonomics
 
+(Built.)
+
 - The rest of the help buttons (§9.3): the selection bar's "Ask about these",
   the Explorer's "Ask about this table", the empty notebook's invitation, and
   the `⌘⇧A` shortcut with its entry in the shortcuts dialog.
@@ -994,6 +1004,13 @@ buttons and one shortcut.
 
 ### Phase 6 — Sessions and persistence
 
+(Built. The conversations are kept in the app's own folder, under
+`agent/<account>/<project>/`, rather than in the project folder as first
+planned: a transcript can hold the user's data, and it should not end up in
+their project, or in their version control, by accident. The association with
+the project is kept, and the assistant's IPC lives in `src/lib/agent-ipc.ts`
+so that it is one module rather than part of the app's.)
+
 - Conversations are stored per project, using pi's session machinery
   (`SessionManager`; optionally `@earendil-works/pi-storage-sqlite-node`), so a
   session survives a restart.
@@ -1005,6 +1022,8 @@ buttons and one shortcut.
 agent still knows the notebook's state.
 
 ### Phase 7 — Hardening, and the things that are not nice to do late
+
+(Built.)
 
 - **Key handling.** The keychain is the only store; the key never reaches the
   renderer; the sidecar holds it for the turn and drops it after.
@@ -1027,11 +1046,12 @@ agent still knows the notebook's state.
 The repo has **no frontend test runner** — only Rust `#[cfg(test)]` modules,
 Python `unittest`, and the scripted dev probe (`src/dev/probe.ts`).
 
-- **Vitest** is added for the frontend and the sidecar, with jsdom:
-  - the pane's message reducer (the streaming protocol's trickiest part);
-  - the settings dialog's behaviour;
-  - the sidecar's protocol framing — split chunks on newlines, redirect
-    stdout, survive a partial line.
+- **Vitest** for the frontend (`pnpm test`), on jsdom:
+  - the assistant's store — a turn, steering, what it waits for, conversations;
+  - what the pane draws in each state, and what it leaves out.
+- **The sidecar's own suite** (`pnpm --filter analyzer-agent test`): the
+  protocol framing — split chunks on newlines, survive a partial line — and a
+  conversation written to disk and read back.
 - **Rust tests** for the tool catalog:
   - `agent_query`: the statement whitelist, the row and byte caps, the
     timeout;
@@ -1057,8 +1077,8 @@ Python `unittest`, and the scripted dev probe (`src/dev/probe.ts`).
     this?";
   - the selection bar's button attaches `3 cells`;
   - every chip can be removed, and removing it removes the context.
-- **The probe** gains `agent`, `agent-turn`, `agent-write`, `agent-refuse` and
-  `agent-run` phases. The probe drives the real UI and reports `[ui]` lines to
+- **The probe** carries `agent`, `agent-turn`, `agent-write`, `agent-refuse`,
+  `agent-run` and `agent-chart*` phases. The probe drives the real UI and reports `[ui]` lines to
   the terminal; it is the only UI verification path on this machine (no screen
   recording, no inspector), so the agent's UI needs probe coverage, not
   screenshots. The write phases check the thing that matters: the cell count

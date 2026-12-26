@@ -87,6 +87,8 @@ those.
 - The assistant can read the notebook and the data, and it can add cells, change
   them, run them and build charts. Every operation it wants to do is shown to
   you first, and nothing happens until you say yes.
+- Conversations are kept per project and per account, in the app's own folder.
+  They are not stored in the project folder.
 - Connections: SQLite and DuckDB files are attached from Sources and remembered
   with the project; PostgreSQL is attached for the session. Other databases
   (MySQL, for one) are still attached from a SQL cell with `ATTACH`.
