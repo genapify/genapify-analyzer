@@ -6,7 +6,7 @@ import { tableFromIPC, type Table } from 'apache-arrow';
 
 import type {
   AppInfo,
-  CatalogItem,
+  Catalog,
   CellKind,
   CellOutputs,
   ChartSpec,
@@ -62,7 +62,7 @@ export const api = {
   restartKernel: () => call<void>('kernel_restart'),
   setupPython: () => call<void>('python_setup'),
 
-  catalog: () => call<CatalogItem[]>('catalog'),
+  catalog: () => call<Catalog>('catalog'),
   tableInfo: (name: string) => call<TableInfo>('table_info', { name }),
   tableColumns: (name: string) => call<ColumnInfo[]>('table_columns', { name }),
   addConnection: (input: ConnectionInput) => call<Project>('connection_add', { ...input }),

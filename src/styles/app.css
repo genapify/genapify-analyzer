@@ -840,13 +840,13 @@ button.cname:hover {
 .g-stale .st {
   color: var(--stale);
 }
-.glyph.g-run {
+.glyph.g-running {
   background: none;
   border: 2px solid var(--accent);
   border-top-color: transparent;
   animation: spin 0.7s linear infinite;
 }
-.g-run .st {
+.g-running .st {
   color: var(--accent);
 }
 .glyph.g-error {
@@ -867,7 +867,7 @@ button.cname:hover {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .glyph.g-run {
+  .glyph.g-running {
     animation: none;
   }
   .between,
@@ -890,7 +890,7 @@ button.cname:hover {
   background: var(--accent-soft);
   color: var(--accent);
 }
-.g-run .runbtn {
+.g-running .runbtn {
   color: var(--accent);
 }
 /* Cell controls that only the cell under the pointer, or the one being worked in, shows. */

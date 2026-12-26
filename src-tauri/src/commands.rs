@@ -20,7 +20,7 @@ use crate::sql::{self, Analysis};
 type S<'a> = State<'a, Arc<AppState>>;
 type Cmd<T> = Result<T, String>;
 
-const BUSY: &str = "a run is in progress";
+pub const BUSY: &str = "a run is in progress";
 
 #[derive(Serialize)]
 pub struct AppInfo {
@@ -84,7 +84,24 @@ pub fn app_info(app: AppHandle, state: S) -> AppInfo {
 
 /// Opens a folder as the project and loads its notebooks.
 pub fn open_project(state: &AppState, dir: &Path) -> Cmd<Project> {
+    // The workspace is held for the whole switch, so that a run cannot start halfway through
+    // and find that the notebook it was running has gone.
+    let mut ws = state.ws.lock().unwrap();
+    if ws.running {
+        return Err(BUSY.to_string());
+    }
     let mut project = project::scan(dir)?;
+    // The notebooks are read before anything is torn down, so a folder that cannot be read
+    // leaves the engine and the notebook that is open as they are.
+    let mut opened = Vec::new();
+    for name in &project.notebooks {
+        let path = dir.join(name);
+        let nb = project::load_notebook(&path)?;
+        opened.push(OpenNotebook::new(Some(path), stem(name), nb));
+    }
+    if opened.is_empty() {
+        opened.push(OpenNotebook::new(None, "Untitled".to_string(), Notebook::default()));
+    }
     state.engine.execute(&format!("SET file_search_path = {}", engine::quote_literal(&dir.to_string_lossy())))?;
     // Nothing from the folder that was open before carries over: its tables and views go with it,
     // and the databases attached to it are let go.
@@ -106,19 +123,6 @@ pub fn open_project(state: &AppState, dir: &Path) -> Cmd<Project> {
         if let Err(err) = attach(state, dir, connection) {
             eprintln!("could not attach {}: {err}", connection.name);
         }
-    }
-    let mut opened = Vec::new();
-    for name in &project.notebooks {
-        let path = dir.join(name);
-        let nb = project::load_notebook(&path)?;
-        opened.push(OpenNotebook::new(Some(path), stem(name), nb));
-    }
-    if opened.is_empty() {
-        opened.push(OpenNotebook::new(None, "Untitled".to_string(), Notebook::default()));
-    }
-    let mut ws = state.ws.lock().unwrap();
-    if ws.running {
-        return Err(BUSY.to_string());
     }
     ws.notebooks = opened;
     ws.active = 0;
@@ -305,7 +309,12 @@ pub fn close_notebook(state: &AppState, index: usize) -> Cmd<NotebookView> {
     if ws.notebooks.is_empty() {
         ws.notebooks.push(OpenNotebook::new(None, "Untitled".to_string(), Notebook::default()));
     }
-    ws.active = ws.active.min(ws.notebooks.len() - 1);
+    // The notebook that was open stays open, unless it was the one that was closed.
+    if index < ws.active {
+        ws.active -= 1;
+    } else if index == ws.active {
+        ws.active = ws.active.min(ws.notebooks.len() - 1);
+    }
     drop(ws);
     state.emit();
     Ok(state.view())
@@ -502,6 +511,7 @@ pub fn duplicate_cells(state: &AppState, ids: &[String]) -> Cmd<NotebookView> {
         copy.reason = None;
         copy.error = None;
         copy.outputs.clear();
+        copy.outputs_rev = 0;
         copy.duration_ms = None;
         copy.prev_defs.clear();
         if copy.kind == CellKind::Sql {
@@ -786,8 +796,8 @@ fn analyze(cell: &mut Cell) {
 // ---- Running ----
 
 #[tauri::command]
-pub fn cell_run(state: S, id: String) {
-    start_run(state.inner(), vec![id]);
+pub fn cell_run(state: S, id: String) -> Cmd<()> {
+    start_run(state.inner(), vec![id])
 }
 
 /// Runs several cells and what depends on them, as one run.
@@ -800,17 +810,17 @@ pub fn cell_outputs(state: S, id: String) -> Cmd<CellOutputs> {
 }
 
 #[tauri::command]
-pub fn cells_run(state: S, ids: Vec<String>) {
-    start_run(state.inner(), ids);
+pub fn cells_run(state: S, ids: Vec<String>) -> Cmd<()> {
+    start_run(state.inner(), ids)
 }
 
 /// Queues a run of `targets` and everything that depends on them.
-pub fn start_run(state: &Arc<AppState>, targets: Vec<String>) {
-    runner::start(state.clone(), targets);
+pub fn start_run(state: &Arc<AppState>, targets: Vec<String>) -> Cmd<()> {
+    runner::start(state.clone(), targets)
 }
 
 #[tauri::command]
-pub fn run_stale(state: S) {
+pub fn run_stale(state: S) -> Cmd<()> {
     let ids = state
         .ws
         .lock()
@@ -822,11 +832,11 @@ pub fn run_stale(state: S) {
         .filter(|c| c.state == CellState::Stale)
         .map(|c| c.id.clone())
         .collect();
-    start_run(state.inner(), ids);
+    start_run(state.inner(), ids)
 }
 
 #[tauri::command]
-pub fn run_all(state: S) {
+pub fn run_all(state: S) -> Cmd<()> {
     let ids = state
         .ws
         .lock()
@@ -838,7 +848,7 @@ pub fn run_all(state: S) {
         .filter(|c| c.kind != CellKind::Markdown)
         .map(|c| c.id.clone())
         .collect();
-    start_run(state.inner(), ids);
+    start_run(state.inner(), ids)
 }
 
 #[tauri::command]
@@ -1024,10 +1034,25 @@ pub async fn table_profile(state: S<'_>, name: String) -> Cmd<Vec<ColumnProfile>
     tauri::async_runtime::spawn_blocking(move || engine.profile(&name)).await.map_err(|e| e.to_string())?
 }
 
+/// What the app can query: the catalog the user browses, and every object of the app's own
+/// database, including the ones it keeps to itself.
+#[derive(Serialize)]
+pub struct Catalog {
+    pub items: Vec<CatalogItem>,
+    /// The names of the app's own tables and views, the private ones among them.
+    pub own: Vec<String>,
+}
+
 #[tauri::command]
-pub async fn catalog(state: S<'_>) -> Cmd<Vec<CatalogItem>> {
+pub async fn catalog(state: S<'_>) -> Cmd<Catalog> {
     let engine = state.engine.clone();
-    tauri::async_runtime::spawn_blocking(move || engine.catalog()).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        let items = engine.catalog()?;
+        let own = engine.own_objects()?.into_iter().map(|(name, _)| name).collect();
+        Ok(Catalog { items, own })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Lets a dev-only script in the webview write to the terminal. See src/dev/probe.ts.

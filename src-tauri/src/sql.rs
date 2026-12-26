@@ -20,6 +20,9 @@ pub struct Analysis {
     pub sql: Vec<String>,
     #[serde(default)]
     pub error: Option<String>,
+    /// Problems the Python kernel found in the cell's source.
+    #[serde(default)]
+    pub errors: Vec<String>,
 }
 
 /// A name a cell defines. `import` marks an imported alias, which several cells may repeat.
@@ -78,6 +81,7 @@ pub fn analyze(source: &str) -> SqlFacts {
             uses,
             sql: Vec::new(),
             error: None,
+            errors: Vec::new(),
         },
         last_is_query,
     }
@@ -216,5 +220,20 @@ mod tests {
     fn reports_syntax_errors() {
         let facts = analyze("SELECT * FROM");
         assert!(facts.analysis.error.is_some());
+    }
+
+    /// The kernel reports the rules a cell breaks under `errors`, and they must survive.
+    #[test]
+    fn keeps_the_errors_the_python_kernel_reports() {
+        let reply = serde_json::json!({
+            "type": "analysis",
+            "id": "x",
+            "defs": [],
+            "uses": [],
+            "sql": [],
+            "errors": ["cannot change 'df' here: it is defined in another cell."],
+        });
+        let analysis: Analysis = serde_json::from_value(reply).unwrap();
+        assert_eq!(analysis.errors, vec!["cannot change 'df' here: it is defined in another cell."]);
     }
 }

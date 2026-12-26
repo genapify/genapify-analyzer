@@ -48,7 +48,11 @@ impl OpenNotebook {
     pub fn refresh(&mut self) {
         self.graph = build_graph(&self.nb.cells);
         for c in &mut self.nb.cells {
-            c.problem = self.graph.problems.get(&c.id).cloned().or_else(|| c.analysis.error.clone());
+            let found = self.graph.problems.get(&c.id).cloned();
+            let problem = found
+                .or_else(|| c.analysis.error.clone())
+                .or_else(|| (!c.analysis.errors.is_empty()).then(|| c.analysis.errors.join("; ")));
+            c.problem = problem;
         }
     }
 
@@ -61,7 +65,6 @@ impl OpenNotebook {
     }
 }
 
-#[derive(Default)]
 pub struct Workspace {
     pub project: Option<Project>,
     /// The databases attached to the project, in the order they were added.
@@ -71,6 +74,22 @@ pub struct Workspace {
     pub cancel: Arc<AtomicBool>,
     pub running: bool,
     seq: u64,
+}
+
+impl Default for Workspace {
+    /// There is always one notebook to show. A project that fails to open leaves this one
+    /// behind, rather than a workspace with no notebook at all, which the frontend cannot read.
+    fn default() -> Self {
+        Workspace {
+            project: None,
+            connections: Vec::new(),
+            notebooks: vec![OpenNotebook::new(None, "Untitled".to_string(), Notebook::default())],
+            active: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
+            running: false,
+            seq: 0,
+        }
+    }
 }
 
 impl Workspace {
@@ -149,4 +168,44 @@ fn history_label(nb: &OpenNotebook, entry: Option<&Entry>) -> Option<HistoryLabe
         other => other.label(entry.count),
     };
     Some(HistoryLabel { label, text: entry.change.is_text() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> AppState {
+        AppState {
+            engine: Arc::new(Engine::new().unwrap()),
+            ws: Mutex::new(Workspace::default()),
+            sidecar: OnceLock::new(),
+            python: Mutex::new(PythonInfo::default()),
+            notify: Box::new(|_| {}),
+            data_addr: String::new(),
+            setting_up: AtomicBool::new(false),
+        }
+    }
+
+    /// A project that fails to open leaves the workspace as it was. There is still a notebook
+    /// to show, so the frontend gets a view rather than a panic.
+    #[test]
+    fn a_workspace_with_no_project_still_has_a_view() {
+        let state = state();
+        let view = state.view();
+        assert_eq!(view.tabs.len(), 1);
+        assert_eq!(view.tabs[0].name, "Untitled");
+    }
+
+    /// A Python cell that breaks a rule shows the problem the kernel found, before it is run.
+    #[test]
+    fn a_python_cell_shows_the_problem_the_kernel_found() {
+        let state = state();
+        let mut ws = state.ws.lock().unwrap();
+        let nb = ws.notebook();
+        let mut cell = Cell::new("c1".to_string(), CellKind::Python, String::new(), "df['x'] = 1".to_string());
+        cell.analysis.errors = vec!["cannot change 'df' here: it is defined in another cell.".to_string()];
+        nb.nb.cells.push(cell);
+        nb.refresh();
+        assert_eq!(nb.nb.cells[0].problem.as_deref(), Some("cannot change 'df' here: it is defined in another cell."));
+    }
 }

@@ -49,6 +49,9 @@ export function DataGrid({ name, rows, columns, sort, filters, version, onSort, 
   // Read by callbacks that must not change identity when the table's shape does.
   const shape = useRef({ rows, columns: columns.length });
   shape.current = { rows, columns: columns.length };
+  // The version the data is at now, so that a page fetched for an older one is not shown.
+  const current = useRef(version);
+  current.current = version;
 
   const query = JSON.stringify({ name, sort, filters });
 
@@ -75,8 +78,10 @@ export function DataGrid({ name, rows, columns, sort, filters, version, onSort, 
       const request = api
         .fetchTable({ name, offset: page * PAGE, limit: PAGE, sort, filters })
         .then((table) => {
-          // The table, order or filter changed while this was loading.
+          // The table, order or filter changed while this was loading, or the data was
+          // replaced by a newer version.
           if (gen !== generation.current) return;
+          if (version !== current.current) return;
           pages.current.set(page, { table, version });
           const cells: { cell: Item }[] = [];
           const first = page * PAGE;

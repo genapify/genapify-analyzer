@@ -48,20 +48,27 @@ const CONNECTIONS_FILE: &str = "connections.json";
 /// The file databases the project remembers. A missing or unreadable file means none.
 pub fn load_connections(dir: &Path) -> Vec<Connection> {
     let Ok(text) = fs::read_to_string(dir.join(CONNECTIONS_FILE)) else { return Vec::new() };
-    serde_json::from_str(&text).unwrap_or_default()
+    // A Postgres string is not kept, so one that an older build wrote is not read back.
+    serde_json::from_str::<Vec<Connection>>(&text)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| c.kind != "postgres")
+        .collect()
 }
 
 pub fn save_connections(dir: &Path, connections: &[Connection]) -> Result<()> {
     let file = dir.join(CONNECTIONS_FILE);
+    // A Postgres string is used for the session only, so it is never written down.
+    let kept: Vec<Connection> = connections.iter().filter(|c| c.kind != "postgres").cloned().collect();
     // A project without connections has no file.
-    if connections.is_empty() {
+    if kept.is_empty() {
         return match fs::remove_file(&file) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(format!("cannot remove {CONNECTIONS_FILE}: {err}")),
         };
     }
-    let text = serde_json::to_string_pretty(connections).map_err(|e| e.to_string())?;
+    let text = serde_json::to_string_pretty(&kept).map_err(|e| e.to_string())?;
     fs::write(file, text).map_err(|e| format!("cannot write {CONNECTIONS_FILE}: {e}"))
 }
 

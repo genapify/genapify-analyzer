@@ -162,6 +162,7 @@ class Kernel:
 
         signal.signal(signal.SIGINT, on_sigint)
         threading.Thread(target=self._read_stdin, daemon=True).start()
+        running: asyncio.Task | None = None
         while True:
             msg = await self.loop.run_in_executor(None, self.requests.get)
             if msg is None:
@@ -170,7 +171,14 @@ class Kernel:
             if kind == "analyze":
                 self.emit({"type": "analysis", "id": msg["id"], **analyze(msg["source"])})
             elif kind == "execute":
-                await self.execute(msg)
+                # The cell runs beside the loop, so that a request to analyse a cell is
+                # answered while it runs. Only one cell runs at a time, though.
+                if running is not None:
+                    try:
+                        await running
+                    except Exception:
+                        pass
+                running = asyncio.create_task(self.execute(msg))
             elif kind == "shutdown":
                 break
 

@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -49,6 +51,9 @@ pub struct Sidecar {
     pending: Pending,
     exec: Arc<Mutex<Option<Exec>>>,
     on_output: OnOutput,
+    /// Counts the kernels that have been started. The reader of an old one leaves the work
+    /// of the new one alone.
+    generation: Arc<AtomicU64>,
 }
 
 impl Sidecar {
@@ -59,10 +64,15 @@ impl Sidecar {
             pending: Arc::new(Mutex::new(HashMap::new())),
             exec: Arc::new(Mutex::new(None)),
             on_output: Arc::new(on_output),
+            generation: Arc::new(AtomicU64::new(0)),
         })
     }
 
     pub fn start(self: &Arc<Self>, python: &Path, module_dir: &Path, data_addr: &str) -> Result<(), String> {
+        // The old kernel is replaced before it is stopped, so that its reader leaves the
+        // work of the new one alone.
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let current = self.generation.clone();
         self.shutdown();
         let mut child = Command::new(python)
             .args(["-m", "analyzer_kernel"])
@@ -82,13 +92,26 @@ impl Sidecar {
         let pending = self.pending.clone();
         let exec = self.exec.clone();
         let on_output = self.on_output.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 match serde_json::from_str::<Value>(&line) {
-                    Ok(msg) => handle(msg, &pending, &exec, &on_output),
+                    Ok(msg) => {
+                        // The kernel says it is ready once it has loaded.
+                        if msg.get("type").and_then(|v| v.as_str()) == Some("ready") {
+                            let _ = ready_tx.send(Ok(()));
+                        }
+                        handle(msg, &pending, &exec, &on_output);
+                    }
                     Err(_) if !line.trim().is_empty() => eprintln!("[python] {line}"),
                     Err(_) => {}
                 }
+            }
+            // It stopped before it was ready.
+            let _ = ready_tx.send(Err("the Python kernel stopped before it was ready".to_string()));
+            // A kernel that has been replaced leaves the work of the new one alone.
+            if current.load(Ordering::SeqCst) != generation {
+                return;
             }
             // The process ended: release anything waiting on it.
             if let Some(ex) = exec.lock().unwrap().take() {
@@ -103,7 +126,11 @@ impl Sidecar {
                 eprintln!("[python] {line}");
             }
         });
-        Ok(())
+        // A kernel that cannot start is not a kernel the app can use.
+        match ready_rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(result) => result,
+            Err(_) => Err("the Python kernel did not start".to_string()),
+        }
     }
 
     /// Asks the kernel which names a Python cell defines and uses.

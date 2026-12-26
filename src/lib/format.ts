@@ -8,8 +8,18 @@ export const dec = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 });
 export const isNumericType = (type: DataType): boolean =>
   type.typeId === Type.Int || type.typeId === Type.Float || type.typeId === Type.Decimal;
 
+/// DuckDB hands a timestamp over as one of the precisions Arrow knows, and a date as one of
+/// its own three kinds.
 export const isTemporalType = (type: DataType): boolean =>
-  type.typeId === Type.Date || type.typeId === Type.Timestamp || type.typeId === Type.Time;
+  type.typeId === Type.Date ||
+  type.typeId === Type.DateDay ||
+  type.typeId === Type.DateMillisecond ||
+  type.typeId === Type.Time ||
+  type.typeId === Type.Timestamp ||
+  type.typeId === Type.TimestampSecond ||
+  type.typeId === Type.TimestampMillisecond ||
+  type.typeId === Type.TimestampMicrosecond ||
+  type.typeId === Type.TimestampNanosecond;
 
 /** A short label for a DuckDB type name such as `Decimal128(18, 2)` or `Timestamp(Microsecond, None)`. */
 export function typeLabel(type: string): string {

@@ -4,6 +4,7 @@ import { useEffect } from 'react';
 
 import * as actions from './actions';
 import { useDialog } from './dialog';
+import { hasUnsentText } from './useDraft';
 import { useApp } from '../store/app';
 
 const mod = (e: KeyboardEvent) => e.metaKey || e.ctrlKey;
@@ -11,6 +12,12 @@ const PANES = ['sources', 'notebook', 'explorer', 'assistant'] as const;
 
 function inTextField(target: EventTarget | null): boolean {
   return target instanceof HTMLElement && !!target.closest('.cm-editor, textarea, input');
+}
+
+/** The cell the event happened in, if it happened in one. */
+function cellOf(target: EventTarget | null): string | null {
+  const el = target instanceof HTMLElement ? target.closest('.cell') : null;
+  return el?.id.startsWith('cell-') ? el.id.slice('cell-'.length) : null;
 }
 
 export function useHotkeys(): void {
@@ -47,7 +54,11 @@ export function useHotkeys(): void {
           const forward = e.shiftKey || key === 'y';
           const entry = forward ? s.nb?.redo : s.nb?.undo;
           // An editor undoes its own typing; anything else goes through the notebook's history.
-          if (!entry || (entry.text && inTextField(e.target))) return;
+          // Typing that is still on its way to the backend counts as well: the notebook does
+          // not know about it yet, and its history would undo the last change of its own.
+          const editing = inTextField(e.target);
+          if (editing && (entry?.text || hasUnsentText(cellOf(e.target)))) return;
+          if (!entry) return;
           run = forward ? actions.redo : actions.undo;
         } else if (!e.shiftKey && !e.altKey && ['1', '2', '3', '4'].includes(e.key)) {
           run = () => s.focusPane(PANES[Number(e.key) - 1]);

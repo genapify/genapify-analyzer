@@ -286,13 +286,43 @@ pub fn build_graph(cells: &[Cell]) -> Graph {
             }
         }
     }
+    // A name that is imported and defined as well is defined twice.
+    for (alias, modules) in &imports {
+        let Some(owners) = definers.get(alias) else { continue };
+        let imported: Vec<usize> = modules.values().flatten().copied().collect();
+        for &o in owners {
+            let where_: Vec<String> = imported.iter().map(|&i| (i + 1).to_string()).collect();
+            problems
+                .entry(cells[o].id.clone())
+                .or_insert_with(|| format!("'{alias}' is defined here, but it is imported in cell {}", where_.join(", ")));
+        }
+        for &o in &imported {
+            let where_: Vec<String> = owners.iter().map(|&i| (i + 1).to_string()).collect();
+            problems
+                .entry(cells[o].id.clone())
+                .or_insert_with(|| format!("'{alias}' is imported here, but it is defined in cell {}", where_.join(", ")));
+        }
+    }
 
     let mut edges = Vec::new();
     let mut seen = HashSet::new();
     for (j, c) in cells.iter().enumerate() {
         for u in &c.analysis.uses {
-            if let Some(owners) = definers.get(&u.to_lowercase()) {
+            let name = u.to_lowercase();
+            if let Some(owners) = definers.get(&name) {
                 for &i in owners {
+                    if i != j && seen.insert((i, j)) {
+                        edges.push((cells[i].id.clone(), cells[j].id.clone()));
+                    }
+                }
+            }
+            // A name that comes from an import depends on the cell that imported it, when
+            // there is only one cell that imported it. With several, there is no one source
+            // to depend on, and the cells that imported it differently are already a problem.
+            if let Some(modules) = imports.get(&name) {
+                let owners: Vec<usize> = modules.values().flatten().copied().collect();
+                if owners.len() == 1 {
+                    let i = owners[0];
                     if i != j && seen.insert((i, j)) {
                         edges.push((cells[i].id.clone(), cells[j].id.clone()));
                     }
@@ -328,6 +358,9 @@ pub fn build_graph(cells: &[Cell]) -> Graph {
         for &i in &stuck {
             problems.entry(cells[i].id.clone()).or_insert_with(|| format!("dependency cycle through cells {}", names.join(", ")));
         }
+        // The cells in the cycle still run, in the order they are written, so that they can be
+        // marked stale like any other cell.
+        order.extend(stuck.iter().map(|&i| cells[i].id.clone()));
     }
 
     Graph { edges, order, problems }
@@ -364,6 +397,7 @@ mod tests {
             uses: uses.iter().map(|u| u.to_string()).collect(),
             sql: Vec::new(),
             error: None,
+            errors: Vec::new(),
         };
         c
     }
@@ -390,8 +424,38 @@ mod tests {
     fn flags_cycles() {
         let cells = vec![cell("a", &["x"], &["y"]), cell("b", &["y"], &["x"])];
         let g = build_graph(&cells);
-        assert!(g.order.is_empty());
         assert!(g.problems["a"].contains("cycle"));
+    }
+
+    /// A cell in a cycle still runs, and is still marked stale when what it needs changes.
+    #[test]
+    fn a_cycle_is_still_run_and_marked_stale() {
+        let cells = vec![cell("a", &["x"], &["y"]), cell("b", &["y"], &["x"])];
+        let g = build_graph(&cells);
+        assert_eq!(g.order.len(), 2);
+        assert_eq!(g.downstream("a").len(), 2);
+    }
+
+    /// A name that comes from an import depends on the cell that imported it.
+    #[test]
+    fn a_name_that_is_imported_depends_on_the_cell_that_imported_it() {
+        let mut a = cell("a", &[], &[]);
+        a.analysis.defs = vec![Def { name: "pd".to_string(), import: Some("pandas".to_string()) }];
+        let cells = vec![a, cell("b", &[], &["pd"])];
+        let g = build_graph(&cells);
+        assert!(g.edges.contains(&("a".to_string(), "b".to_string())));
+        assert_eq!(g.downstream("a"), vec!["a".to_string(), "b".to_string()]);
+    }
+
+    /// A name that is imported in one cell and defined in another is defined twice.
+    #[test]
+    fn a_name_that_is_both_imported_and_defined_is_a_problem() {
+        let mut a = cell("a", &[], &[]);
+        a.analysis.defs = vec![Def { name: "pd".to_string(), import: Some("pandas".to_string()) }];
+        let cells = vec![a, cell("b", &["pd"], &[])];
+        let g = build_graph(&cells);
+        assert!(g.problems["a"].contains("pd"));
+        assert!(g.problems["b"].contains("pd"));
     }
 
     #[test]

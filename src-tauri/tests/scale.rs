@@ -21,7 +21,8 @@ fn a_large_notebook_has_a_small_snapshot() {
         cells.push(cell);
     }
     let mut ws = Workspace::default();
-    ws.notebooks.push(OpenNotebook::new(None, "big".to_string(), Notebook { version: 1, cells }));
+    // The workspace opens with a notebook of its own, so the big one takes its place.
+    ws.notebooks = vec![OpenNotebook::new(None, "big".to_string(), Notebook { version: 1, cells })];
     let state = AppState {
         engine,
         ws: Mutex::new(ws),

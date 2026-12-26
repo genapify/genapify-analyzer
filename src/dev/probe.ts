@@ -4,6 +4,7 @@
 // "[ui]" lines. It is never part of a production build.
 
 import { api } from '../lib/ipc';
+import { assignSeries } from '../lib/series';
 import type { CellKind } from '../lib/types';
 import { useApp } from '../store/app';
 
@@ -299,6 +300,12 @@ async function main() {
     await send('cell-menu-closed', { open: !!document.querySelector('.menu') });
   });
 
+  await step('catalog', async () => {
+    // Every result the app makes is a view, and the catalog says how big it is.
+    await sleep(300);
+    await send('catalog', useApp.getState().catalog.map((c) => ({ name: c.name, kind: c.kind, rows: c.rows })));
+  });
+
   await step('palette', async () => {
     key({ key: 'k', metaKey: true });
     const input = await until('the palette', () => document.querySelector<HTMLInputElement>('.palette-input'));
@@ -339,6 +346,45 @@ async function main() {
     key({ key: 'z', metaKey: true });
     await until('the second undo', () => count() === start);
     await send('undo', { start, deleted, undone, redone, end: count() });
+  });
+
+  await step('series', async () => {
+    // Every category gets a slot of its own, and the ones past the palette share one.
+    const three = assignSeries('probe-three', ['north', 'south', 'east']);
+    const many = assignSeries('probe-many', ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i']);
+    await send('palette', {
+      three: [...three.entries()].sort(),
+      nineSize: many.size,
+      nineSlots: [...many.values()].sort((a, b) => a - b),
+    });
+  });
+
+  await step('p0', async () => {
+    // Run everything, so the cells have results to lose.
+    byText('.topbar .btn', 'Run all')?.click();
+    await waitForRun();
+    await send('p0-run', { c3: cellInfo().find((c) => c.id === 'c3') });
+
+    // A Python cell that breaks a rule shows the problem the kernel found.
+    await useApp.getState().act(api.setSource('c4', 'from polars import *\n'));
+    const badge = await until('the problem', () => document.querySelector('#cell-c4 .problem'));
+    await send('p0-problem', { problem: text(badge), title: badge.getAttribute('title') });
+
+    // A cell that is deleted and put back has no outputs: the ones it had are gone.
+    document.querySelector<HTMLElement>('#cell-c3 .cellhead button[aria-label="Cell actions"]')?.click();
+    (await until('the cell menu', () => byText('.menu-item', 'Delete cell'))).click();
+    await until('the cell to go', () => !document.querySelector('#cell-c3'));
+    key({ key: 'z', metaKey: true });
+    await until('the cell to come back', () => document.querySelector('#cell-c3'));
+    await sleep(600);
+    await send('p0-undo', {
+      state: stateOf(document.querySelector('#cell-c3')!),
+      outputs: Array.from(document.querySelectorAll('#cell-c3 .outs > *')).map((o) => o.className),
+      cached: useApp.getState().outputs['c3'] ?? null,
+    });
+
+    // The Python cell is put back as it was, so the steps that follow see the same notebook.
+    await useApp.getState().act(api.setSource('c4', 'import polars as pl\n\ntop = sql("SELECT * FROM top_regions")\ntop.head(10)'));
   });
 
   await step('move', async () => {

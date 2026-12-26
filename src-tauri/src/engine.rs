@@ -4,9 +4,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
-use duckdb::arrow::array::{Array, Float64Array, Int64Array, StringArray, UInt64Array};
+use duckdb::arrow::array::{
+    Array, Decimal128Array, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, StringArray, UInt16Array,
+    UInt32Array, UInt64Array, UInt8Array,
+};
 use duckdb::arrow::compute::concat_batches;
-use duckdb::arrow::datatypes::SchemaRef;
+use duckdb::arrow::datatypes::{DataType, SchemaRef};
 use duckdb::arrow::record_batch::RecordBatch;
 use duckdb::vtab::arrow::{ArrowBatchRegistration, ArrowVTab};
 use duckdb::{params, Connection, InterruptHandle, ToSql};
@@ -24,8 +27,31 @@ pub fn quote_ident(name: &str) -> String {
 }
 
 /// Quotes a table name from the catalog, which may be qualified as database.schema.table.
+/// A dot inside quotes belongs to the name, so `"2024.sales"` is one name and not two.
 pub fn quote_name(name: &str) -> String {
-    name.split('.').map(quote_ident).collect::<Vec<_>>().join(".")
+    let mut parts: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    for c in name.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                current.push(c);
+            }
+            '.' if !quoted => parts.push(std::mem::take(&mut current)),
+            _ => current.push(c),
+        }
+    }
+    parts.push(current);
+    parts.iter().map(|part| quote_ident(&unquote(part))).collect::<Vec<_>>().join(".")
+}
+
+/// The name inside its quotes, with the doubled quotes of an escaped one put back.
+fn unquote(part: &str) -> String {
+    match part.strip_prefix('"').and_then(|p| p.strip_suffix('"')) {
+        Some(inner) => inner.replace("\"\"", "\""),
+        None => part.to_string(),
+    }
 }
 
 /// Whether a name can be used as a table name without quoting.
@@ -188,6 +214,28 @@ impl Engine {
         conn.execute_batch(sql).map_err(e)
     }
 
+    /// The SQL for a name from the catalog. A name may be qualified as database.schema.name,
+    /// and a name may also have a dot in it, so it is only read as a qualification when the
+    /// engine has no object by the whole name.
+    fn sql(&self, name: &str) -> String {
+        if name.contains('.') && self.has_object(name) {
+            return quote_ident(name);
+        }
+        quote_name(name)
+    }
+
+    /// Whether the app's own database has an object by exactly this name.
+    fn has_object(&self, name: &str) -> bool {
+        let sql = "SELECT count(*) FROM (
+            SELECT table_name AS name FROM duckdb_tables() WHERE database_name = 'memory' AND schema_name = 'main' AND table_name = ?
+            UNION ALL
+            SELECT view_name AS name FROM duckdb_views() WHERE database_name = 'memory' AND schema_name = 'main' AND view_name = ?
+        )";
+        self.query(sql, &[&name as &dyn ToSql, &name as &dyn ToSql])
+            .map(|(_, batches)| batches.first().map(|b| b.num_rows() > 0).unwrap_or(false))
+            .unwrap_or(false)
+    }
+
     /// Whether a single statement produces rows.
     pub fn returns_rows(&self, sql: &str) -> Result<bool> {
         let conn = self.lock()?;
@@ -216,8 +264,12 @@ impl Engine {
             return Ok(None);
         };
         if !head.is_empty() {
-            let batch: String = head.iter().map(|s| format!("{s}; ")).collect();
-            self.execute(&batch)?;
+            // One statement at a time. A `--` comment ends at the newline after it, and the
+            // splitter has already taken that newline away, so a batch would let the comment
+            // swallow the statement that follows it.
+            for stmt in head {
+                self.execute(stmt)?;
+            }
         }
         let produces_rows = match crate::sql::last_is_query(last) {
             Some(query) => query,
@@ -227,8 +279,18 @@ impl Engine {
             self.execute(last)?;
             return Ok(None);
         }
-        self.execute(&format!("CREATE OR REPLACE VIEW {} AS {last}", quote_ident(name)))?;
-        self.table_info(name).map(Some)
+        let view = format!("CREATE OR REPLACE VIEW {} AS {last}", quote_ident(name));
+        match self.execute(&view) {
+            Ok(()) => return self.table_info(name).map(Some),
+            Err(err) => {
+                // A statement such as PRAGMA cannot be the body of a view, so its rows are
+                // kept in a table instead. A query that is simply wrong fails both ways, and
+                // the first error is the one worth showing.
+                let (schema, batches) = self.query(last, &[]).map_err(|_| err)?;
+                self.register_arrow(name, schema, &batches)?;
+                return self.table_info(name).map(Some);
+            }
+        }
     }
 
     /// Replaces `name` with the contents of an Arrow stream.
@@ -265,10 +327,19 @@ impl Engine {
             for i in 0..b.num_rows() {
                 let (database, schema) = (databases.value(i), schemas.value(i));
                 let own = database == "memory" && schema == "main";
+                let name = if own { names.value(i).to_string() } else { format!("{database}.{schema}.{}", names.value(i)) };
+                let kind = kinds.value(i).to_string();
+                // A view has no size of its own, but DuckDB counts the rows it stands for
+                // without reading them, so the catalog can tell how big a result is.
+                let count = if kind == "view" {
+                    self.scalar_u64(&format!("SELECT count(*) FROM {}", self.sql(&name))).ok()
+                } else {
+                    rows.filter(|r| !r.is_null(i)).map(|r| r.value(i) as u64)
+                };
                 out.push(CatalogItem {
-                    name: if own { names.value(i).to_string() } else { format!("{database}.{schema}.{}", names.value(i)) },
-                    kind: kinds.value(i).to_string(),
-                    rows: rows.filter(|r| !r.is_null(i)).map(|r| r.value(i)),
+                    name,
+                    kind,
+                    rows: count.map(|n| n as i64),
                     database: if own { None } else { Some(database.to_string()) },
                 });
             }
@@ -307,13 +378,13 @@ impl Engine {
     }
 
     pub fn table_info(&self, name: &str) -> Result<TableInfo> {
-        let rows = self.scalar_u64(&format!("SELECT count(*) FROM {}", quote_name(name)))?;
+        let rows = self.scalar_u64(&format!("SELECT count(*) FROM {}", self.sql(name)))?;
         Ok(TableInfo { name: name.to_string(), rows, columns: self.table_columns(name)? })
     }
 
     /// A table's columns, without counting its rows.
     pub fn table_columns(&self, name: &str) -> Result<Vec<ColumnInfo>> {
-        let (schema, _) = self.query(&format!("SELECT * FROM {} LIMIT 0", quote_name(name)), &[])?;
+        let (schema, _) = self.query(&format!("SELECT * FROM {} LIMIT 0", self.sql(name)), &[])?;
         Ok(schema
             .fields()
             .iter()
@@ -323,7 +394,7 @@ impl Engine {
 
     /// A window of rows for the grid. Sorting and filtering are pushed down.
     pub fn fetch(&self, q: &TableQuery) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-        let mut sql = format!("SELECT * FROM {}", quote_name(&q.name));
+        let mut sql = format!("SELECT * FROM {}", self.sql(&q.name));
         if !q.filters.is_empty() {
             let preds: Vec<String> = q.filters.iter().map(filter_sql).collect();
             sql.push_str(" WHERE ");
@@ -338,7 +409,7 @@ impl Engine {
 
     /// How many rows the table has once the filters are applied.
     pub fn count(&self, q: &TableQuery) -> Result<u64> {
-        let mut sql = format!("SELECT count(*) FROM {}", quote_name(&q.name));
+        let mut sql = format!("SELECT count(*) FROM {}", self.sql(&q.name));
         if !q.filters.is_empty() {
             let preds: Vec<String> = q.filters.iter().map(filter_sql).collect();
             sql.push_str(" WHERE ");
@@ -349,25 +420,33 @@ impl Engine {
 
     /// The rows behind a chart: x, optional colour, and y, aggregated in DuckDB.
     pub fn chart_data(&self, spec: &ChartSpec) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-        self.query(&chart_sql(spec), &[])
+        self.query(&chart_sql(spec, &self.sql(&spec.source)), &[])
     }
 
     pub fn profile(&self, name: &str) -> Result<Vec<ColumnProfile>> {
-        let (_, batches) = self.query(&format!("SUMMARIZE {}", quote_name(name)), &[])?;
+        let table = self.sql(name);
+        let (schema, batches) = self.query(&format!("SUMMARIZE {table}"), &[])?;
+        // The summary is read by name: the columns it answers with are not in a fixed order.
+        let field = |name: &str| schema.index_of(name).ok();
+        let cell = |b: &RecordBatch, name: &str, i: usize| -> Option<String> {
+            field(name).and_then(|c| text(b.column(c).as_ref(), i))
+        };
         let mut out = Vec::new();
         for b in &batches {
             for i in 0..b.num_rows() {
-                let cname = text(b.column(0).as_ref(), i).unwrap_or_default();
-                let ctype = text(b.column(1).as_ref(), i).unwrap_or_default();
-                let (bins, top) = self.distribution(name, &cname, &ctype)?;
+                let cname = cell(b, "column_name", i).unwrap_or_default();
+                let ctype = cell(b, "column_type", i).unwrap_or_default();
+                // A column DuckDB will not cast, such as an interval, has no distribution to
+                // show, but it must not take the rest of the profile down with it.
+                let (bins, top) = self.distribution(&table, &cname, &ctype).unwrap_or_default();
                 out.push(ColumnProfile {
-                    distinct: text(b.column(4).as_ref(), i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) as u64,
-                    nulls: text(b.column(11).as_ref(), i)
+                    distinct: cell(b, "approx_unique", i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) as u64,
+                    nulls: cell(b, "null_percentage", i)
                         .map(|v| v.trim_end_matches('%').parse::<f64>().unwrap_or(0.0))
                         .unwrap_or(0.0),
-                    min: text(b.column(2).as_ref(), i),
-                    max: text(b.column(3).as_ref(), i),
-                    avg: text(b.column(5).as_ref(), i),
+                    min: cell(b, "min", i),
+                    max: cell(b, "max", i),
+                    avg: cell(b, "avg", i),
                     name: cname,
                     data_type: ctype,
                     bins,
@@ -380,11 +459,14 @@ impl Engine {
 
     /// Twelve equal-width bins for numbers and dates, the most frequent values otherwise.
     fn distribution(&self, table: &str, column: &str, ctype: &str) -> Result<(Vec<u64>, Vec<(String, u64)>)> {
-        let t = quote_name(table);
+        let t = table.to_string();
         let c = quote_ident(column);
         let lower = ctype.to_lowercase();
-        let numeric = ["int", "float", "double", "decimal", "real"].iter().any(|k| lower.contains(k));
-        let temporal = lower.contains("date") || lower.contains("time");
+        // An interval holds "int" and casts to nothing DuckDB will make a number of, so it is
+        // left out of both.
+        let interval = lower.contains("interval");
+        let numeric = !interval && ["int", "float", "double", "decimal", "real"].iter().any(|k| lower.contains(k));
+        let temporal = !interval && (lower.contains("date") || lower.contains("time"));
         if numeric || temporal {
             let expr = if temporal { format!("epoch(CAST({c} AS TIMESTAMP))") } else { format!("CAST({c} AS DOUBLE)") };
             let (_, bounds) = self.query(&format!("SELECT min({expr}), max({expr}) FROM {t}"), &[])?;
@@ -465,8 +547,8 @@ fn filter_sql(f: &Filter) -> String {
     }
 }
 
-fn chart_sql(spec: &ChartSpec) -> String {
-    let t = quote_name(&spec.source);
+fn chart_sql(spec: &ChartSpec, source: &str) -> String {
+    let t = source.to_string();
     let x = quote_ident(&spec.x);
     let unit = spec.time_unit.as_deref().filter(|u| !u.is_empty() && *u != "none");
     let xexpr = match unit {
@@ -518,11 +600,41 @@ fn num(col: &dyn Array, i: usize) -> Option<f64> {
     if let Some(a) = col.as_any().downcast_ref::<Float64Array>() {
         return Some(a.value(i));
     }
+    if let Some(a) = col.as_any().downcast_ref::<Float32Array>() {
+        return Some(a.value(i) as f64);
+    }
     if let Some(a) = col.as_any().downcast_ref::<Int64Array>() {
+        return Some(a.value(i) as f64);
+    }
+    if let Some(a) = col.as_any().downcast_ref::<Int32Array>() {
+        return Some(a.value(i) as f64);
+    }
+    if let Some(a) = col.as_any().downcast_ref::<Int16Array>() {
+        return Some(a.value(i) as f64);
+    }
+    if let Some(a) = col.as_any().downcast_ref::<Int8Array>() {
         return Some(a.value(i) as f64);
     }
     if let Some(a) = col.as_any().downcast_ref::<UInt64Array>() {
         return Some(a.value(i) as f64);
+    }
+    if let Some(a) = col.as_any().downcast_ref::<UInt32Array>() {
+        return Some(a.value(i) as f64);
+    }
+    if let Some(a) = col.as_any().downcast_ref::<UInt16Array>() {
+        return Some(a.value(i) as f64);
+    }
+    if let Some(a) = col.as_any().downcast_ref::<UInt8Array>() {
+        return Some(a.value(i) as f64);
+    }
+    // DuckDB's decimals come back as 128-bit numbers with a scale: 5000 with a scale of two
+    // is 50.00.
+    if let Some(a) = col.as_any().downcast_ref::<Decimal128Array>() {
+        let scale = match a.data_type() {
+            DataType::Decimal128(_, scale) => *scale,
+            _ => 0,
+        };
+        return Some(a.value(i) as f64 / 10f64.powi(scale as i32));
     }
     None
 }
@@ -561,6 +673,23 @@ mod tests {
         assert!(e.table_info("q1").is_err());
     }
 
+    /// A statement that cannot be the body of a view still keeps its rows.
+    #[test]
+    fn a_statement_that_cannot_be_a_view_keeps_its_rows() {
+        let e = engine();
+        let info = e.run_sql("PRAGMA version", "v").unwrap().unwrap();
+        assert!(info.rows >= 1);
+        // A query that is simply wrong fails, and says why.
+        assert!(e.run_sql("SELECT * FROM nowhere", "w").is_err());
+    }
+
+    #[test]
+    fn a_comment_at_the_end_of_a_statement_does_not_eat_the_next_one() {
+        let e = engine();
+        e.run_sql("SELECT 1 AS a -- note\n;\nCREATE TABLE made AS SELECT 2 AS b;\nSELECT * FROM made", "q1").unwrap();
+        assert_eq!(e.table_info("made").unwrap().rows, 1);
+    }
+
     #[test]
     fn pushes_sorting_and_filtering_down() {
         let e = engine();
@@ -584,6 +713,16 @@ mod tests {
         assert!(catalog.iter().any(|i| i.name == "v" && i.kind == "view"));
     }
 
+    /// A view is a result the user made, so the catalog says how big it is.
+    #[test]
+    fn a_view_in_the_catalog_has_a_row_count() {
+        let e = engine();
+        e.run_sql("SELECT * FROM sales", "v").unwrap();
+        let catalog = e.catalog().unwrap();
+        let view = catalog.iter().find(|i| i.name == "v").unwrap();
+        assert_eq!(view.rows, Some(3));
+    }
+
     #[test]
     fn profiles_columns() {
         let e = engine();
@@ -594,6 +733,40 @@ mod tests {
         assert_eq!(amount.bins.iter().sum::<u64>(), 3);
         let region = profile.iter().find(|c| c.name == "region").unwrap();
         assert_eq!(region.top.len(), 2);
+    }
+
+    /// The summary counts the nulls and the distinct values, which are not the row count.
+    #[test]
+    fn the_profile_counts_nulls_and_distinct_values() {
+        let e = engine();
+        e.execute("CREATE TABLE t AS SELECT * FROM (VALUES (1, 'North', 10.5), (2, 'North', NULL), (3, 'West', 20.0)) v(id, region, amount)").unwrap();
+        let profile = e.profile("t").unwrap();
+        let amount = profile.iter().find(|c| c.name == "amount").unwrap();
+        assert_eq!(amount.distinct, 2);
+        assert!((amount.nulls - 33.33).abs() < 0.1, "nulls was {}", amount.nulls);
+        let region = profile.iter().find(|c| c.name == "region").unwrap();
+        assert_eq!(region.distinct, 2);
+    }
+
+    /// A column DuckDB will not cast must not take the rest of the profile down with it.
+    #[test]
+    fn an_interval_column_does_not_take_the_profile_down() {
+        let e = engine();
+        e.execute("CREATE TABLE t AS SELECT INTERVAL 3 DAY AS iv, 1 AS n").unwrap();
+        let profile = e.profile("t").unwrap();
+        assert_eq!(profile.len(), 2);
+        let iv = profile.iter().find(|c| c.name == "iv").unwrap();
+        assert_eq!(iv.data_type, "INTERVAL");
+    }
+
+    /// A dot inside a name belongs to the name, and not to a qualification.
+    #[test]
+    fn a_name_with_a_dot_in_it_is_one_name() {
+        let e = engine();
+        e.execute("CREATE TABLE \"2024.sales\" AS SELECT 1 AS a").unwrap();
+        assert_eq!(e.table_info("2024.sales").unwrap().rows, 1);
+        // A name that is qualified is still read as a qualification.
+        assert_eq!(quote_name("db.main.users"), "\"db\".\"main\".\"users\"");
     }
 
     #[test]

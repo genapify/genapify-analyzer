@@ -20,7 +20,12 @@ const registry = new Map<string, (string | undefined)[]>();
 export function assignSeries(key: string, categories: string[]): Map<string, number> {
   const present = new Set(categories);
   // A slot is kept for as long as its category is in the data, and released when it is not.
-  const slots = (registry.get(key) ?? []).map((name) => (name !== undefined && present.has(name) ? name : undefined));
+  // The palette has a fixed number of slots, so the list is as long as the palette from the
+  // start: a category that is new finds a free slot.
+  const slots: (string | undefined)[] = new Array(SERIES_SLOTS).fill(undefined);
+  (registry.get(key) ?? []).forEach((name, slot) => {
+    if (slot < SERIES_SLOTS && name !== undefined && present.has(name)) slots[slot] = name;
+  });
   const assigned = new Map<string, number>();
   slots.forEach((name, slot) => {
     if (name !== undefined) assigned.set(name, slot);

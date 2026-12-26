@@ -51,7 +51,7 @@ fn runs_the_sample_notebook() {
     let names: Vec<String> = state.ws.lock().unwrap().notebook().nb.cells.iter().map(|c| c.name.clone()).collect();
     assert_eq!(names, ["sales_2026", "top_regions", "monthly", "top", "", ""]);
 
-    commands::start_run(&state, vec!["c1".to_string()]);
+    commands::start_run(&state, vec!["c1".to_string()]).unwrap();
     let deadline = Instant::now() + Duration::from_secs(90);
     // The runner starts on the async runtime: wait for it to pick the run up, then to finish.
     loop {
@@ -99,7 +99,7 @@ fn runs_the_sample_notebook() {
         let view = commands::add_cell(&state, kind, None, None);
         let id = view.cells.last().unwrap().cell.id.clone();
         tauri::async_runtime::block_on(commands::set_source(&state, &id, source)).unwrap();
-        commands::start_run(&state, vec![id.clone()]);
+        commands::start_run(&state, vec![id.clone()]).unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let state_now = state.ws.lock().unwrap().notebook().cell(&id).map(|c| c.state);

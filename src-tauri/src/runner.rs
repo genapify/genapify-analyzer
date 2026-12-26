@@ -10,28 +10,36 @@ use crate::notebook::{cell_number, stale_defs, Cell, CellKind, CellState, Output
 use crate::session::AppState;
 
 /// Queues a run of `targets` and everything that depends on them.
-/// Does nothing while another run is in progress.
-pub fn start(state: Arc<AppState>, targets: Vec<String>) {
+/// Says so when another run is in progress, rather than dropping the request.
+pub fn start(state: Arc<AppState>, targets: Vec<String>) -> Result<(), String> {
+    let (order, edges) = {
+        let ws = state.ws.lock().unwrap();
+        if ws.running {
+            return Err(crate::commands::BUSY.to_string());
+        }
+        let nb = &ws.notebooks[ws.active];
+        let mut want: HashSet<String> = HashSet::new();
+        for id in &targets {
+            want.extend(nb.graph.downstream(id));
+        }
+        let order: Vec<String> = nb.graph.order.iter().filter(|c| want.contains(c.as_str())).cloned().collect();
+        let edges = nb.graph.edges.clone();
+        (order, edges)
+    };
+    if order.is_empty() {
+        return Ok(());
+    }
+    {
+        let mut ws = state.ws.lock().unwrap();
+        if ws.running {
+            return Err(crate::commands::BUSY.to_string());
+        }
+        // The run is claimed now, so that a second request does not slip in before the
+        // task below has started.
+        ws.running = true;
+        ws.cancel.store(false, Ordering::SeqCst);
+    }
     tauri::async_runtime::spawn(async move {
-        let (order, edges) = {
-            let mut ws = state.ws.lock().unwrap();
-            if ws.running {
-                return;
-            }
-            let nb = &ws.notebooks[ws.active];
-            let mut want: HashSet<String> = HashSet::new();
-            for id in &targets {
-                want.extend(nb.graph.downstream(id));
-            }
-            let order: Vec<String> = nb.graph.order.iter().filter(|c| want.contains(c.as_str())).cloned().collect();
-            if order.is_empty() {
-                return;
-            }
-            let edges = nb.graph.edges.clone();
-            ws.running = true;
-            ws.cancel.store(false, Ordering::SeqCst);
-            (order, edges)
-        };
         state.emit();
 
         // Cells downstream of a cell that failed, and the cell that failed.
@@ -76,6 +84,9 @@ pub fn start(state: Arc<AppState>, targets: Vec<String>) {
                 let cancelled = ws.is_cancelled();
                 let nb = ws.notebook();
                 let Some(c) = nb.cell(id) else { continue };
+                // The cell was edited while it ran: `cell` is the copy that was run, and this is
+                // the cell as it is now.
+                let edited = c.source != cell.source || c.name != cell.name;
                 c.duration_ms = Some(started.elapsed().as_millis() as u64);
                 let error = match &outcome {
                     Ok(outputs) => outputs.iter().find_map(error_text),
@@ -97,7 +108,14 @@ pub fn start(state: Arc<AppState>, targets: Vec<String>) {
                     (Ok(outputs), None) => {
                         c.outputs = outputs;
                         c.outputs_rev += 1;
-                        c.state = CellState::Ok;
+                        if edited {
+                            // The result is not the result of what is in the editor now, so the
+                            // cell is stale rather than done.
+                            c.state = CellState::Stale;
+                            c.reason = Some("edited while running".to_string());
+                        } else {
+                            c.state = CellState::Ok;
+                        }
                     }
                     (Err(msg), _) => {
                         c.state = CellState::Error;
@@ -138,6 +156,7 @@ pub fn start(state: Arc<AppState>, targets: Vec<String>) {
         }
         state.emit();
     });
+    Ok(())
 }
 
 fn error_text(output: &Output) -> Option<String> {

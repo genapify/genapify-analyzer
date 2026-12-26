@@ -43,6 +43,8 @@ interface AppState {
   python: PythonInfo | null;
   project: Project | null;
   catalog: CatalogItem[];
+  /** Every object of the app's own database, including the ones it keeps to itself. */
+  objects: string[];
   /** Table name to column names, for SQL completion. */
   schema: Record<string, string[]>;
   nb: NotebookView | null;
@@ -159,7 +161,12 @@ function fetchOutputs(id: string): void {
   api
     .cellOutputs(id)
     .then((fresh) =>
-      useApp.setState((s) => (fresh.rev >= (s.outputs[id]?.rev ?? -1) ? { outputs: { ...s.outputs, [id]: fresh } } : s)),
+      useApp.setState((s) => {
+        // The cell's outputs were dropped while this was on its way: there is nothing to show.
+        const cell = s.nb?.cells.find((c) => c.id === id);
+        if (!cell || cell.outputs_rev === 0) return s;
+        return fresh.rev >= (s.outputs[id]?.rev ?? -1) ? { outputs: { ...s.outputs, [id]: fresh } } : s;
+      }),
     )
     .catch(() => undefined);
 }
@@ -180,6 +187,7 @@ export const useApp = create<AppState>()((set, get) => ({
   python: null,
   project: null,
   catalog: [],
+  objects: [],
   schema: {},
   nb: null,
   pinned: [],
@@ -223,15 +231,23 @@ export const useApp = create<AppState>()((set, get) => ({
     const known = get().outputs;
     const stale = view.cells.filter((c) => c.outputs_rev > 0 && (known[c.id]?.rev ?? 0) !== c.outputs_rev);
     const switched = !!prev && (prev.path !== view.path || prev.active !== view.active);
-    set((s) => ({
-      nb: view,
-      // The outputs of notebooks that are no longer shown are dropped when the notebook changes.
-      outputs: switched ? Object.fromEntries(Object.entries(s.outputs).filter(([id]) => view.cells.some((c) => c.id === id))) : s.outputs,
-      activeCell: s.activeCell && view.cells.some((c) => c.id === s.activeCell) ? s.activeCell : null,
-      builderCell: s.builderCell && view.cells.some((c) => c.id === s.builderCell) ? s.builderCell : null,
-      find: s.find.open ? findOver(s.find, view.cells) : s.find,
-      selected: s.selected.every((id) => view.cells.some((c) => c.id === id)) ? s.selected : s.selected.filter((id) => view.cells.some((c) => c.id === id)),
-    }));
+    set((s) => {
+      // A cell whose outputs are gone has rev 0, and the cached ones go with them. A cell that
+      // was deleted and put back this way would otherwise keep showing the result it had before.
+      const outputs = { ...s.outputs };
+      for (const c of view.cells) {
+        if (c.outputs_rev === 0) delete outputs[c.id];
+      }
+      return {
+        nb: view,
+        // The outputs of notebooks that are no longer shown are dropped when the notebook changes.
+        outputs: switched ? Object.fromEntries(Object.entries(outputs).filter(([id]) => view.cells.some((c) => c.id === id))) : outputs,
+        activeCell: s.activeCell && view.cells.some((c) => c.id === s.activeCell) ? s.activeCell : null,
+        builderCell: s.builderCell && view.cells.some((c) => c.id === s.builderCell) ? s.builderCell : null,
+        find: s.find.open ? findOver(s.find, view.cells) : s.find,
+        selected: s.selected.every((id) => view.cells.some((c) => c.id === id)) ? s.selected : s.selected.filter((id) => view.cells.some((c) => c.id === id)),
+      };
+    });
     for (const cell of stale) fetchOutputs(cell.id);
     // A finished run can add or drop tables.
     if (prev?.running && !view.running) {
@@ -265,7 +281,7 @@ export const useApp = create<AppState>()((set, get) => ({
 
   refreshCatalog: async () => {
     try {
-      const catalog = await api.catalog();
+      const { items: catalog, own } = await api.catalog();
       const schema: Record<string, string[]> = {};
       await Promise.all(
         catalog.slice(0, 40).map(async (item) => {
@@ -280,7 +296,7 @@ export const useApp = create<AppState>()((set, get) => ({
         }),
       );
       // Keep the same object when nothing changed, so editors are not reconfigured after every run.
-      set((s) => ({ catalog, schema: sameSchema(s.schema, schema) ? s.schema : schema }));
+      set((s) => ({ catalog, objects: own, schema: sameSchema(s.schema, schema) ? s.schema : schema }));
     } catch (err) {
       get().toast('error', errorText(err));
     }

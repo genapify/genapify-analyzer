@@ -143,6 +143,13 @@ export interface Opened {
   recent: string[];
 }
 
+export interface Catalog {
+  /** What the user can browse. */
+  items: CatalogItem[];
+  /** Every object of the app's own database, including the ones it keeps to itself. */
+  own: string[];
+}
+
 export interface CatalogItem {
   name: string;
   kind: string;

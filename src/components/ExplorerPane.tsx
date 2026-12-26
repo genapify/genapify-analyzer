@@ -19,6 +19,7 @@ export function ExplorerPane() {
   const activePin = useApp((s) => s.activePin);
   const view = useApp((s) => s.view);
   const catalog = useApp((s) => s.catalog);
+  const objects = useApp((s) => s.objects);
   const setView = useApp((s) => s.setView);
   const pin = useApp((s) => s.pin);
   const selectPin = useApp((s) => s.selectPin);
@@ -28,14 +29,16 @@ export function ExplorerPane() {
   // A pinned table can be dropped by re-running a cell. It takes a moment to be sure:
   // the catalog is refetched after every run, and a new table is not in it until that lands.
   useEffect(() => {
-    const absent = pinned.filter((name) => !catalog.some((item) => item.name === name));
+    // A Python cell's result is one of the objects the app keeps to itself, and the catalog
+    // does not show it, so the engine's own objects are asked as well.
+    const absent = pinned.filter((name) => !catalog.some((item) => item.name === name) && !objects.includes(name));
     if (!absent.length) {
       setMissing([]);
       return;
     }
     const timer = window.setTimeout(() => setMissing(absent), 1500);
     return () => window.clearTimeout(timer);
-  }, [pinned, catalog]);
+  }, [pinned, catalog, objects]);
 
   const select = (index: number) => {
     const next = pinned[(index + pinned.length) % pinned.length];
