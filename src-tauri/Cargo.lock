@@ -53,6 +53,7 @@ dependencies = [
  "arrow-ipc",
  "duckdb",
  "keyring",
+ "ring",
  "serde",
  "serde_json",
  "sqlparser",

@@ -1,5 +1,6 @@
 //! Analyzer: a notebook app for data analysis.
 
+pub mod accounts;
 pub mod agent;
 pub mod agent_events;
 pub mod agent_tools;
@@ -82,6 +83,14 @@ pub fn run() {
 
             app.manage(state.clone());
             tauri::async_runtime::spawn(commands::analyze_python(state));
+
+            // Whoever was signed in when the app last closed is still signed in, if they asked to be.
+            if let Ok(dir) = app.path().app_data_dir() {
+                let settings = std::fs::read_to_string(dir.join("settings.json")).ok().and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+                if let Some(session) = settings.and_then(|settings| accounts::remembered(&settings, &dir)) {
+                    accounts::restore(session);
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -125,6 +134,16 @@ pub fn run() {
             commands::connection_remove,
             commands::write_text_file,
             commands::dev_report,
+            commands::recent_clear,
+            commands::image_read,
+            commands::auth_current,
+            commands::auth_register,
+            commands::auth_login,
+            commands::auth_logout,
+            commands::auth_account_reset,
+            commands::auth_profile_update,
+            commands::auth_password_change,
+            commands::auth_account_delete,
             commands::agent_status,
             commands::agent_settings_get,
             commands::agent_settings_set,

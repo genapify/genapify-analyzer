@@ -8,6 +8,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::accounts::{self, Account, Profile, Session};
 use crate::agent::{self};
 use crate::agent_events;
 use crate::agent_tools;
@@ -68,17 +69,60 @@ fn remember_project(app: &AppHandle, path: &str) -> Vec<String> {
     recent
 }
 
-/// Writes the settings file, keeping the parts this call does not mention.
-pub fn write_settings(app: &AppHandle, changes: serde_json::Value) {
+/// Replaces the settings file.
+fn write_all_settings(app: &AppHandle, settings: &serde_json::Value) {
     let Ok(dir) = app.path().app_data_dir() else { return };
     let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join("settings.json"), settings.to_string());
+}
+
+/// Writes the settings file, keeping the parts this call does not mention.
+pub fn write_settings(app: &AppHandle, changes: serde_json::Value) {
     let mut settings = read_settings(app);
     if let (Some(settings), Some(changes)) = (settings.as_object_mut(), changes.as_object()) {
         for (key, value) in changes {
             settings.insert(key.clone(), value.clone());
         }
     }
-    let _ = std::fs::write(dir.join("settings.json"), settings.to_string());
+    write_all_settings(app, &settings);
+}
+
+/// The assistant's settings as an account has them: its own, or, for an account that has not
+/// chosen for itself, what the app had before it had accounts. With no account, those are the ones.
+fn agent_settings_of(settings: &serde_json::Value, account: Option<&str>) -> agent::AgentSettings {
+    let own: Option<agent::AgentSettings> = account.and_then(|id| serde_json::from_value(settings["accounts"][id]["agent"].clone()).ok());
+    own.or_else(|| serde_json::from_value(settings["agent"].clone()).ok()).unwrap_or_default()
+}
+
+/// Puts an account's assistant settings into the settings. With no account they go where the
+/// app kept them before it had accounts. The rest of the settings are left as they were.
+fn put_agent_settings(settings: &mut serde_json::Value, account: Option<&str>, value: serde_json::Value) {
+    let Some(root) = settings.as_object_mut() else { return };
+    let Some(id) = account else {
+        root.insert("agent".to_string(), value);
+        return;
+    };
+    let accounts = root.entry("accounts").or_insert_with(|| serde_json::json!({}));
+    if let Some(accounts) = accounts.as_object_mut() {
+        let own = accounts.entry(id.to_string()).or_insert_with(|| serde_json::json!({}));
+        if let Some(own) = own.as_object_mut() {
+            own.insert("agent".to_string(), value);
+        }
+    }
+}
+
+/// Takes an account's own settings out of the settings.
+fn forget_account(settings: &mut serde_json::Value, id: &str) {
+    if let Some(accounts) = settings.get_mut("accounts").and_then(|accounts| accounts.as_object_mut()) {
+        accounts.remove(id);
+    }
+}
+
+/// Drops everything an account set for itself.
+fn forget_own_settings(app: &AppHandle, id: &str) {
+    let mut settings = read_settings(app);
+    forget_account(&mut settings, id);
+    write_all_settings(app, &settings);
 }
 
 #[tauri::command]
@@ -1104,6 +1148,30 @@ pub fn dev_report(message: String) {
     eprintln!("[ui] {message}");
 }
 
+/// Forgets the projects opened before. The project that is open stays open.
+#[tauri::command]
+pub fn recent_clear(app: AppHandle) -> Vec<String> {
+    write_settings(&app, serde_json::json!({ "recent": [] }));
+    Vec::new()
+}
+
+/// The bytes of the picture at a path, or why it cannot be had.
+fn read_picture(path: &str) -> Result<Vec<u8>, String> {
+    const LIMIT: u64 = 20 * 1024 * 1024;
+    // How large it is is looked at first, so that a huge file is never read into memory.
+    let size = std::fs::metadata(path).map_err(|e| format!("cannot read {path}: {e}"))?.len();
+    if size > LIMIT {
+        return Err("That picture is too large. Choose one under 20 MB.".to_string());
+    }
+    std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))
+}
+
+/// The bytes of a picture the user chose for their profile photo.
+#[tauri::command]
+pub fn image_read(path: String) -> Cmd<tauri::ipc::Response> {
+    Ok(tauri::ipc::Response::new(read_picture(&path)?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1114,6 +1182,110 @@ mod tests {
 
     fn open(cells: Vec<Cell>) -> OpenNotebook {
         OpenNotebook::new(None, "test".to_string(), Notebook { version: 1, cells })
+    }
+
+    // ---- Accounts and their settings ----
+
+    fn assistant(model: &str) -> agent::AgentSettings {
+        agent::AgentSettings {
+            provider: "anthropic".to_string(),
+            model: model.to_string(),
+            thinking_level: "medium".to_string(),
+            permission: "ask-all".to_string(),
+        }
+    }
+
+    fn model_of(settings: &serde_json::Value, account: Option<&str>) -> String {
+        agent_settings_of(settings, account).model
+    }
+
+    #[test]
+    fn the_assistants_settings_are_an_accounts_own() {
+        let mut settings = serde_json::json!({
+            "agent": assistant("legacy"),
+            "accounts": { "a1": { "agent": assistant("mine") }, "a2": {} },
+            "project": "/p",
+        });
+        assert_eq!(model_of(&settings, Some("a1")), "mine");
+        assert_eq!(model_of(&settings, Some("a2")), "legacy", "an account that has not chosen takes what the app had");
+        assert_eq!(model_of(&settings, Some("a3")), "legacy");
+        assert_eq!(model_of(&settings, None), "legacy", "with nobody signed in nothing changes");
+
+        put_agent_settings(&mut settings, Some("a2"), serde_json::to_value(assistant("a2s")).unwrap());
+        put_agent_settings(&mut settings, Some("a1"), serde_json::to_value(assistant("a1s")).unwrap());
+        assert_eq!(model_of(&settings, Some("a1")), "a1s");
+        assert_eq!(model_of(&settings, Some("a2")), "a2s");
+        assert_eq!(model_of(&settings, None), "legacy", "what the app had is left as it was");
+        assert_eq!(settings["accounts"]["a1"]["agent"]["model"], "a1s");
+        assert_eq!(settings["project"], "/p", "the rest of the settings is left as it was");
+
+        forget_account(&mut settings, "a1");
+        assert_eq!(model_of(&settings, Some("a1")), "legacy");
+        assert_eq!(model_of(&settings, Some("a2")), "a2s", "another account keeps its own");
+    }
+
+    #[test]
+    fn with_nobody_signed_in_the_assistants_settings_go_where_they_always_did() {
+        let mut settings = serde_json::json!({ "accounts": { "a1": { "agent": assistant("mine") } } });
+        put_agent_settings(&mut settings, None, serde_json::to_value(assistant("shared")).unwrap());
+        assert_eq!(settings["agent"]["model"], "shared");
+        assert_eq!(model_of(&settings, None), "shared");
+        assert_eq!(model_of(&settings, Some("a1")), "mine");
+    }
+
+    #[test]
+    fn assistant_settings_that_are_not_ones_are_passed_over() {
+        let empty = serde_json::json!({});
+        assert_eq!(model_of(&empty, Some("a1")), agent::AgentSettings::default().model);
+        assert_eq!(model_of(&empty, None), agent::AgentSettings::default().model);
+
+        // A part that was written without the rest takes the defaults for what is missing.
+        let part = serde_json::json!({ "accounts": { "a1": { "agent": { "model": "only-this" } } } });
+        let mut expected = serde_json::to_value(agent::AgentSettings::default()).unwrap();
+        expected["model"] = "only-this".into();
+        assert_eq!(serde_json::to_value(agent_settings_of(&part, Some("a1"))).unwrap(), expected);
+
+        // One that cannot be read at all is not an account's choice.
+        let broken = serde_json::json!({ "agent": assistant("legacy"), "accounts": { "a1": { "agent": "not settings" } } });
+        assert_eq!(model_of(&broken, Some("a1")), "legacy");
+    }
+
+    /// A folder of its own for a test that needs files.
+    fn temp_dir(what: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("analyzer-{what}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_picture_is_read_as_its_bytes() {
+        let dir = temp_dir("image");
+        let path = dir.join("photo.png");
+        let bytes = vec![0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10];
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(read_picture(path.to_str().unwrap()).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_picture_that_is_too_large_is_refused_without_being_read() {
+        let dir = temp_dir("large");
+        let path = dir.join("big.png");
+        // A file that is mostly holes: twenty-one megabytes on disk, and nothing to read.
+        std::fs::File::create(&path).unwrap().set_len(21 * 1024 * 1024).unwrap();
+        let Err(err) = read_picture(path.to_str().unwrap()) else {
+            panic!("a picture of 21 MB was read");
+        };
+        assert_eq!(err, "That picture is too large. Choose one under 20 MB.");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_picture_that_is_not_there_says_so() {
+        let Err(err) = read_picture("/no/such/picture.png") else {
+            panic!("a picture that is not there was read");
+        };
+        assert!(err.starts_with("cannot read /no/such/picture.png:"), "{err}");
     }
 
     fn ids(nb: &OpenNotebook) -> Vec<&str> {
@@ -1207,6 +1379,101 @@ mod tests {
     }
 }
 
+// ---- Accounts ----
+
+fn data_dir(app: &AppHandle) -> Cmd<PathBuf> {
+    app.path().app_data_dir().map_err(|e| e.to_string())
+}
+
+fn signed_in() -> Cmd<Session> {
+    accounts::current().ok_or_else(|| "Sign in to continue.".to_string())
+}
+
+/// Starts the session for an account, and writes it down when the user asked to stay signed in.
+fn start_session(app: &AppHandle, account: Account, remember: bool) -> Session {
+    let session = accounts::sign_in(account);
+    let kept = if remember { serde_json::json!({ "account": session.account.id, "since": session.since }) } else { serde_json::Value::Null };
+    write_settings(app, serde_json::json!({ "session": kept }));
+    session
+}
+
+/// Ends the session, and forgets the account that was remembered.
+fn end_session(app: &AppHandle) {
+    accounts::sign_out();
+    write_settings(app, serde_json::json!({ "session": null }));
+}
+
+/// Who is signed in, if anyone.
+#[tauri::command]
+pub fn auth_current() -> Option<Session> {
+    accounts::current()
+}
+
+#[tauri::command]
+pub async fn auth_register(app: AppHandle, name: String, email: String, password: String, remember: bool) -> Cmd<Session> {
+    let dir = data_dir(&app)?;
+    // Hashing a password takes a moment, and belongs off the thread that draws the window.
+    let account = tauri::async_runtime::spawn_blocking(move || accounts::register(&dir, &name, &email, &password))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(start_session(&app, account, remember))
+}
+
+#[tauri::command]
+pub async fn auth_login(app: AppHandle, email: String, password: String, remember: bool) -> Cmd<Session> {
+    let dir = data_dir(&app)?;
+    let account = tauri::async_runtime::spawn_blocking(move || accounts::login(&dir, &email, &password))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(start_session(&app, account, remember))
+}
+
+#[tauri::command]
+pub fn auth_logout(app: AppHandle) {
+    end_session(&app);
+}
+
+/// Removes an account whose password is lost, so that it can be created again. Its notebooks
+/// and data are not touched.
+#[tauri::command]
+pub fn auth_account_reset(app: AppHandle, email: String) -> Cmd<()> {
+    let dir = data_dir(&app)?;
+    let account = accounts::find_by_email(&dir, &email).ok_or_else(|| "There is no account with that email on this Mac.".to_string())?;
+    accounts::delete(&dir, &account.id)?;
+    forget_own_settings(&app, &account.id);
+    Ok(())
+}
+
+/// Saves the signed-in account's profile.
+#[tauri::command]
+pub async fn auth_profile_update(app: AppHandle, profile: Profile) -> Cmd<Session> {
+    let id = signed_in()?.account.id;
+    let dir = data_dir(&app)?;
+    let account = tauri::async_runtime::spawn_blocking(move || accounts::update_profile(&dir, &id, &profile))
+        .await
+        .map_err(|e| e.to_string())??;
+    accounts::refresh(account).ok_or_else(|| "Sign in to continue.".to_string())
+}
+
+#[tauri::command]
+pub async fn auth_password_change(app: AppHandle, current: String, next: String) -> Cmd<()> {
+    let id = signed_in()?.account.id;
+    let dir = data_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || accounts::change_password(&dir, &id, &current, &next))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Removes the signed-in account from this machine, and signs it out.
+#[tauri::command]
+pub fn auth_account_delete(app: AppHandle) -> Cmd<()> {
+    let id = signed_in()?.account.id;
+    accounts::delete(&data_dir(&app)?, &id)?;
+    forget_own_settings(&app, &id);
+    end_session(&app);
+    Ok(())
+}
+
 // ---- The assistant ----
 
 /// What the pane needs to know about the assistant.
@@ -1215,19 +1482,18 @@ pub fn agent_status(state: S) -> agent::AgentStatus {
     state.agent.get().map(|agent| agent.status()).unwrap_or_default()
 }
 
-/// The assistant's settings: which provider and model it talks to.
+/// The assistant's settings: which provider and model it talks to. Each account has its own.
 #[tauri::command]
 pub fn agent_settings_get(app: AppHandle) -> agent::AgentSettings {
-    read_settings(&app)
-        .get("agent")
-        .and_then(|value| serde_json::from_value(value.clone()).ok())
-        .unwrap_or_default()
+    agent_settings_of(&read_settings(&app), accounts::current().map(|session| session.account.id).as_deref())
 }
 
 /// Points the assistant at a model. The key is not here; it lives in the keychain.
 #[tauri::command]
 pub fn agent_settings_set(app: AppHandle, state: S, settings: agent::AgentSettings) -> agent::AgentSettings {
-    write_settings(&app, serde_json::json!({ "agent": settings }));
+    let mut all = read_settings(&app);
+    put_agent_settings(&mut all, accounts::current().map(|session| session.account.id).as_deref(), serde_json::to_value(&settings).unwrap_or_default());
+    write_all_settings(&app, &all);
     if let Some(agent) = state.agent.get() {
         agent.set_permission(&settings.permission);
     }
