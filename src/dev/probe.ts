@@ -8,6 +8,7 @@ import { assignSeries } from '../lib/series';
 import type { CellKind } from '../lib/types';
 import { useAgent } from '../store/agent';
 import { useApp } from '../store/app';
+import { accountSteps, enterAccount, leaveAccount } from './account-probe';
 
 const errors: string[] = [];
 window.addEventListener('error', (e) => errors.push(`${e.message} @ ${e.filename}:${e.lineno}`));
@@ -137,7 +138,11 @@ api.chartData = (spec) => {
 // A hidden window stops answering IPC calls after about 20 idle seconds; a steady ping keeps it awake.
 setInterval(() => void send('ping', Date.now()), 5000);
 
+// What the walk hands to the steps that live in modules of their own.
+const kit = { step, send, until, sleep, byText, text, rect, setValue, key };
+
 async function main() {
+  await enterAccount(kit);
   await until('the notebook to load', () => cells().length >= 6);
   await sleep(500);
   await send('layout', {
@@ -860,8 +865,13 @@ async function main() {
     await send('theme', { theme: document.documentElement.dataset.theme, page: getComputedStyle(document.documentElement).getPropertyValue('--page').trim() });
     document.querySelector<HTMLElement>('[aria-label="Switch to light theme"]')?.click();
   });
+
+  await accountSteps(kit);
 }
 
 main()
   .catch((err) => send('failed', String(err?.stack ?? err)))
-  .finally(() => send('errors', errors));
+  .finally(async () => {
+    await leaveAccount().catch((err) => send('failed:leave', String(err)));
+    await send('errors', errors);
+  });
