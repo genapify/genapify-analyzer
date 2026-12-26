@@ -96,23 +96,20 @@ textarea {
   gap: 8px;
   font-weight: 600;
 }
+/* The symbol: navy on light chrome, and in the ink colour on dark, where navy would vanish. */
 .mark {
-  position: relative;
-  width: 16px;
-  height: 16px;
-  border-radius: 4px;
-  background: var(--accent);
+  flex: none;
+  width: 18px;
+  height: 18px;
+  background: url('/logo-mark.svg') center / contain no-repeat;
 }
-.mark::after {
-  content: '';
-  position: absolute;
-  right: 3px;
-  bottom: 3px;
-  width: 6px;
-  height: 6px;
-  border-radius: 1px;
-  background: var(--on-accent);
-  opacity: 0.9;
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .mark {
+    background-image: url('/logo-mark-dark.svg');
+  }
+}
+:root[data-theme='dark'] .mark {
+  background-image: url('/logo-mark-dark.svg');
 }
 .crumb {
   flex: 1;

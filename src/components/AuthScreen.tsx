@@ -119,7 +119,6 @@ export function AuthScreen() {
         <div className="auth-bar" data-tauri-drag-region>
           <span className="brand">
             <span className="mark" />
-            Analyzer
           </span>
         </div>
         <div className="auth-pitch">
