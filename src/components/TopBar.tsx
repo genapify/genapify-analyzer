@@ -1,16 +1,15 @@
-import { FolderOpen, Moon, Redo2, Save, Search, Square, Sun, Undo2 } from 'lucide-react';
+import { FolderOpen, Redo2, Save, Search, Square, Undo2 } from 'lucide-react';
 
 import * as actions from '../lib/actions';
-import { useDark } from '../lib/useDark';
 import { useApp } from '../store/app';
+import { AccountMenu } from './AccountMenu';
+import { ThemeButton } from './ui';
 
 export function TopBar() {
   const nb = useApp((s) => s.nb);
   const project = useApp((s) => s.project);
-  const setTheme = useApp((s) => s.setTheme);
   const setPaletteOpen = useApp((s) => s.setPaletteOpen);
 
-  const dark = useDark();
   const undo = nb?.undo;
   const redo = nb?.redo;
 
@@ -65,9 +64,9 @@ export function TopBar() {
         <button className="btn icon" type="button" onClick={() => setPaletteOpen(true)} aria-label="Commands" title="Commands (Cmd+K)">
           <Search size={14} strokeWidth={1.5} />
         </button>
-        <button className="btn icon" type="button" onClick={() => setTheme(dark ? 'light' : 'dark')} aria-label={dark ? 'Switch to light theme' : 'Switch to dark theme'} title={dark ? 'Switch to light theme' : 'Switch to dark theme'}>
-          {dark ? <Sun size={15} strokeWidth={1.5} /> : <Moon size={15} strokeWidth={1.5} />}
-        </button>
+        <ThemeButton />
+        <span className="rule" />
+        <AccountMenu />
       </div>
     </header>
   );

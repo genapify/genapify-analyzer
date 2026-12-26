@@ -2,10 +2,13 @@
 
 import { create } from 'zustand';
 
+import { errorText } from '../lib/errors';
 import { findMatches, keepIndex, type Match } from '../lib/find';
 import { api } from '../lib/ipc';
-import { applyPrefs, loadPrefs, type Prefs, type ThemePref } from '../lib/theme';
+import type { PageId } from '../lib/pages';
+import { applyPrefs, loadPrefs, type Prefs } from '../lib/theme';
 import type { CatalogItem, Cell, CellOutputs, ChartSpec, ConnectionInput, Filter, NotebookView, Output, Project, PythonInfo } from '../lib/types';
+import { useAuth } from './auth';
 
 export type ExplorerView = 'table' | 'chart' | 'profile';
 export type PaneId = 'sources' | 'notebook' | 'explorer' | 'assistant';
@@ -75,6 +78,8 @@ interface AppState {
   selected: string[];
   anchor: string | null;
   paletteOpen: boolean;
+  /** The page open over the workspace: the profile, or a section of the settings. */
+  page: PageId | null;
   find: FindState;
   panelCommand: PanelCommand | null;
   focusRequest: { pane: PaneId; seq: number } | null;
@@ -109,7 +114,11 @@ interface AppState {
   /** Starts or stops editing a chart cell in the Explorer's builder. */
   editChart: (cellId: string | null, spec?: ChartSpec) => void;
   setChartDraft: (spec: ChartSpec) => void;
-  setTheme: (theme: ThemePref) => void;
+  /** Shows an account's preferences, and puts them into effect. */
+  showPrefsFor: (accountId?: string) => void;
+  setPrefs: (patch: Partial<Prefs>) => void;
+  openPage: (page: PageId) => void;
+  closePage: () => void;
   setActiveCell: (id: string | null) => void;
   setSelected: (ids: string[]) => void;
   toggleSelected: (id: string) => void;
@@ -128,12 +137,6 @@ interface AppState {
 
 const isView = (value: unknown): value is NotebookView =>
   !!value && typeof value === 'object' && 'seq' in value;
-
-/** What a failed command said, without the "Error: " a wrapper may add. */
-export function errorText(err: unknown): string {
-  const text = err instanceof Error ? err.message : String(err);
-  return text.replace(/^Error:\s*/, '') || 'Something went wrong';
-}
 
 /** The find state over a new set of cells, keeping the match on screen if it is still there. */
 function findOver(find: FindState, cells: Cell[]): FindState {
@@ -207,6 +210,7 @@ export const useApp = create<AppState>()((set, get) => ({
   selected: [],
   anchor: null,
   paletteOpen: false,
+  page: null,
   find: { open: false, query: '', matches: [], index: 0 },
   panelCommand: null,
   focusRequest: null,
@@ -417,11 +421,22 @@ export const useApp = create<AppState>()((set, get) => ({
 
   setChartDraft: (spec) => set((s) => ({ chartDrafts: { ...s.chartDrafts, [spec.source]: spec } })),
 
-  setTheme: (theme) => {
-    const prefs = { ...get().prefs, theme };
-    applyPrefs(prefs);
+  showPrefsFor: (accountId) => {
+    const prefs = loadPrefs(accountId);
+    applyPrefs(prefs, accountId);
     set({ prefs });
   },
+
+  setPrefs: (patch) => {
+    const accountId = useAuth.getState().session?.account.id;
+    const prefs = { ...get().prefs, ...patch };
+    applyPrefs(prefs, accountId);
+    set({ prefs });
+  },
+
+  openPage: (page) => set({ page }),
+
+  closePage: () => set({ page: null }),
 
   setActiveCell: (id) => set({ activeCell: id }),
 

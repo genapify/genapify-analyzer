@@ -20,7 +20,9 @@ import type {
   ConnectionInput,
   NotebookView,
   Opened,
+  ProfileInput,
   Project,
+  Session,
   TableInfo,
   TableQuery,
 } from './types';
@@ -77,6 +79,20 @@ export const api = {
   fetchTable: (query: TableQuery) => arrow('table_fetch', { query }),
   chartData: (spec: ChartSpec) => arrow('chart_data', { spec }),
   writeTextFile: (path: string, contents: string) => call<void>('write_text_file', { path, contents }),
+
+  // Accounts.
+  currentSession: () => call<Session | null>('auth_current'),
+  login: (email: string, password: string, remember: boolean) => call<Session>('auth_login', { email, password, remember }),
+  register: (name: string, email: string, password: string, remember: boolean) => call<Session>('auth_register', { name, email, password, remember }),
+  logout: () => call<void>('auth_logout'),
+  /** Removes an account whose password is lost, so that it can be created again. */
+  resetAccount: (email: string) => call<void>('auth_account_reset', { email }),
+  saveProfile: (profile: ProfileInput) => call<Session>('auth_profile_update', { profile }),
+  changePassword: (current: string, next: string) => call<void>('auth_password_change', { current, next }),
+  deleteAccount: () => call<void>('auth_account_delete'),
+  clearRecent: () => call<string[]>('recent_clear'),
+  /** The bytes of a picture the user chose. */
+  readImage: (path: string) => call<ArrayBuffer>('image_read', { path }),
 
   /** Dev only: prints a line in the app's terminal. */
   report: (message: string) => call<void>('dev_report', { message }),

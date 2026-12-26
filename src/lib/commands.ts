@@ -4,7 +4,7 @@ import * as actions from './actions';
 import { useDialog } from './dialog';
 import { focusCell } from './cells';
 import { joinPath, stripExtension } from '../components/ui';
-import { useApp } from '../store/app';
+import { useApp, type PaneId } from '../store/app';
 import { KIND_LABEL, type Cell } from './types';
 
 export interface Command {
@@ -82,11 +82,21 @@ export function buildCommands(): Command[] {
 
   add({ id: 'toggle-sources', group: 'View', title: 'Toggle Sources', keywords: 'sidebar left collapse expand hide show', shortcut: '⌘B', run: () => s.commandPanel('left', 'toggle') });
   add({ id: 'toggle-assistant', group: 'View', title: 'Toggle Assistant', keywords: 'sidebar right collapse expand hide show chat', shortcut: '⌥⌘B', run: () => s.commandPanel('right', 'toggle') });
-  add({ id: 'focus-notebook', group: 'View', title: 'Go to Notebook', shortcut: '⌘2', run: () => s.focusPane('notebook') });
-  add({ id: 'focus-explorer', group: 'View', title: 'Go to Explorer', shortcut: '⌘3', run: () => s.focusPane('explorer') });
-  add({ id: 'theme-light', group: 'View', title: 'Switch to light theme', keywords: 'appearance colour', disabled: s.prefs.theme === 'light', run: () => s.setTheme('light') });
-  add({ id: 'theme-dark', group: 'View', title: 'Switch to dark theme', keywords: 'appearance colour', disabled: s.prefs.theme === 'dark', run: () => s.setTheme('dark') });
-  add({ id: 'theme-system', group: 'View', title: 'Follow the system theme', keywords: 'appearance colour auto', disabled: s.prefs.theme === 'system', run: () => s.setTheme('system') });
+  // From a page, going to a column leaves the page first.
+  const goTo = (pane: PaneId) => () => {
+    s.closePage();
+    s.focusPane(pane);
+  };
+  add({ id: 'focus-notebook', group: 'View', title: 'Go to Notebook', shortcut: '⌘2', run: goTo('notebook') });
+  add({ id: 'focus-explorer', group: 'View', title: 'Go to Explorer', shortcut: '⌘3', run: goTo('explorer') });
+  add({ id: 'theme-light', group: 'View', title: 'Switch to light theme', keywords: 'appearance colour', disabled: s.prefs.theme === 'light', run: () => s.setPrefs({ theme: 'light' }) });
+  add({ id: 'theme-dark', group: 'View', title: 'Switch to dark theme', keywords: 'appearance colour', disabled: s.prefs.theme === 'dark', run: () => s.setPrefs({ theme: 'dark' }) });
+  add({ id: 'theme-system', group: 'View', title: 'Follow the system theme', keywords: 'appearance colour auto', disabled: s.prefs.theme === 'system', run: () => s.setPrefs({ theme: 'system' }) });
+
+  add({ id: 'profile', group: 'Account', title: 'Open Profile', keywords: 'account user', run: () => s.openPage('profile') });
+  add({ id: 'settings', group: 'Account', title: 'Open Settings', keywords: 'preferences options', shortcut: '⌘,', run: () => s.openPage('general') });
+  add({ id: 'sign-out', group: 'Account', title: 'Sign out', keywords: 'log out leave', run: () => void actions.signOut() });
+  if (s.page) add({ id: 'back', group: 'View', title: 'Back to the notebook', keywords: 'close settings profile', run: () => s.closePage() });
 
   cells.forEach((cell, i) => {
     add({ id: `go-${cell.id}`, group: 'Go to', title: `Cell ${i + 1}: ${cellTitle(cell)}`, keywords: 'jump', run: () => focusCell(cell.id) });
@@ -95,7 +105,8 @@ export function buildCommands(): Command[] {
     add({ id: `pin-${item.name}`, group: 'Go to', title: `Explore ${item.name}`, keywords: `pin table ${item.kind}`, run: () => s.pin(item.name) });
   }
 
-  return commands;
+  // A page covers the notebook, so what is under it is not what the commands would act on.
+  return s.page ? commands.filter((command) => command.group === 'Account' || command.group === 'View') : commands;
 }
 
 /** Whether a command matches what was typed: every word has to appear somewhere in its text. */

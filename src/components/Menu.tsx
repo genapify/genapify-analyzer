@@ -1,6 +1,6 @@
 // A list of actions that opens from a button.
 
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 
 import { formatKeys } from '../lib/shortcuts';
@@ -12,6 +12,10 @@ export interface MenuItem {
   onSelect: () => void;
   disabled?: boolean;
   danger?: boolean;
+  /** An icon before the label. */
+  icon?: ReactNode;
+  /** A line above this item. */
+  separated?: boolean;
 }
 
 interface MenuProps {
@@ -19,13 +23,15 @@ interface MenuProps {
   trigger: ReactNode;
   triggerClassName?: string;
   align?: 'left' | 'right';
+  /** Shown above the items, not as one of them. */
+  header?: ReactNode;
   items: MenuItem[];
 }
 
-export function Menu({ label, trigger, triggerClassName, align, items }: MenuProps) {
+export function Menu({ label, trigger, triggerClassName, align, header, items }: MenuProps) {
   return (
     <Popover label={label} trigger={trigger} triggerClassName={triggerClassName} align={align}>
-      {(close) => <MenuList items={items} close={close} />}
+      {(close) => <MenuList header={header} items={items} close={close} />}
     </Popover>
   );
 }
@@ -73,7 +79,7 @@ export function ContextMenu({ at, items, onClose }: { at: { x: number; y: number
   );
 }
 
-function MenuList({ items, close }: { items: MenuItem[]; close: () => void }) {
+function MenuList({ header, items, close }: { header?: ReactNode; items: MenuItem[]; close: () => void }) {
   const ref = useRef<HTMLDivElement>(null);
   const enabled = (from: number, step: number) => {
     for (let i = from; i >= 0 && i < items.length; i += step) if (!items[i].disabled) return i;
@@ -119,20 +125,24 @@ function MenuList({ items, close }: { items: MenuItem[]; close: () => void }) {
 
   return (
     <div ref={ref} role="menu" className="menu" onKeyDown={onKeyDown}>
+      {header}
       {items.map((item, i) => (
-        <button
-          key={item.label}
-          type="button"
-          role="menuitem"
-          className={`menu-item ${item.danger ? 'danger' : ''}`}
-          disabled={item.disabled}
-          tabIndex={i === active ? 0 : -1}
-          onMouseEnter={() => !item.disabled && setActive(i)}
-          onClick={() => choose(item)}
-        >
-          <span>{item.label}</span>
-          {item.shortcut && <kbd>{formatKeys(item.shortcut)}</kbd>}
-        </button>
+        <Fragment key={item.label}>
+          {item.separated && <div className="menu-sep" role="separator" />}
+          <button
+            type="button"
+            role="menuitem"
+            className={`menu-item ${item.danger ? 'danger' : ''}`}
+            disabled={item.disabled}
+            tabIndex={i === active ? 0 : -1}
+            onMouseEnter={() => !item.disabled && setActive(i)}
+            onClick={() => choose(item)}
+          >
+            {item.icon}
+            <span>{item.label}</span>
+            {item.shortcut && <kbd>{formatKeys(item.shortcut)}</kbd>}
+          </button>
+        </Fragment>
       ))}
     </div>
   );

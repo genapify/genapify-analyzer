@@ -11,6 +11,7 @@ import '@fontsource/source-serif-4/600.css';
 import '@glideapps/glide-data-grid/dist/index.css';
 import './styles/tokens.css';
 import './styles/app.css';
+import './styles/account.css';
 
 import App from './App';
 import { applyPrefs, loadPrefs } from './lib/theme';

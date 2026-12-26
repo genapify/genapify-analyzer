@@ -116,9 +116,11 @@ export function CodeEditor({ cell, onRun, onNext, autoFocus }: EditorProps & { a
   }, [isSql, schema]);
 
   // A stable object: the editor is reconfigured whenever this one changes identity, which would be on every keystroke.
+  // It changes when the preference does, and then every editor is set up again.
+  const lineNumbers = useApp((s) => s.prefs.lineNumbers);
   const basicSetup = useMemo(
     () => ({
-      lineNumbers: false,
+      lineNumbers,
       foldGutter: false,
       highlightActiveLine: false,
       highlightSelectionMatches: false,
@@ -128,7 +130,7 @@ export function CodeEditor({ cell, onRun, onNext, autoFocus }: EditorProps & { a
       indentOnInput: true,
       searchKeymap: false,
     }),
-    [],
+    [lineNumbers],
   );
 
   return (

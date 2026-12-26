@@ -270,3 +270,37 @@ export interface AgentAttachment {
   label: string;
   kind: 'cell' | 'cells' | 'table' | 'notebook';
 }
+
+// ---- Accounts ----
+
+/** A profile as the backend keeps it. Times are seconds since the epoch. */
+export interface Account {
+  id: string;
+  name: string;
+  email: string;
+  role: string;
+  bio: string;
+  /** Which of the avatar colours shows behind the initials, 0 to 5. */
+  color: number;
+  /** A small photo, as a data URL. */
+  avatar: string | null;
+  created_at: number;
+  last_seen: number;
+  password_changed_at: number;
+}
+
+/** The signed-in account, and when it signed in. */
+export interface Session {
+  account: Account;
+  since: number;
+}
+
+/** The whole profile as the form has it. */
+export interface ProfileInput {
+  name: string;
+  email: string;
+  role: string;
+  bio: string;
+  color: number;
+  avatar: string | null;
+}

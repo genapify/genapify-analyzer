@@ -6,6 +6,7 @@ import * as actions from './actions';
 import { useDialog } from './dialog';
 import { hasUnsentText } from './useDraft';
 import { useApp } from '../store/app';
+import { useAuth } from '../store/auth';
 
 const mod = (e: KeyboardEvent) => e.metaKey || e.ctrlKey;
 const PANES = ['sources', 'notebook', 'explorer', 'assistant'] as const;
@@ -26,10 +27,20 @@ export function useHotkeys(): void {
       if (e.repeat) return;
       const s = useApp.getState();
       const dialogs = useDialog.getState();
-      if (s.paletteOpen || dialogs.question || dialogs.namePrompt || dialogs.sheet) return;
+      // Nothing here applies until someone is signed in.
+      if (!useAuth.getState().session || s.paletteOpen || dialogs.question || dialogs.namePrompt || dialogs.sheet) return;
 
       if (mod(e)) {
         const key = e.key.toLowerCase();
+        if (key === ',' && !e.shiftKey && !e.altKey) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (s.page) s.closePage();
+          else s.openPage('general');
+          return;
+        }
+        // A page covers the notebook, and keeps only the shortcuts that belong to the app as a whole.
+        if (s.page && key !== 'k' && key !== '/') return;
         let run: (() => void) | undefined;
         if (key === 's' && !e.shiftKey) {
           run = () => void actions.save();

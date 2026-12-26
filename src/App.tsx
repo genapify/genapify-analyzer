@@ -4,10 +4,12 @@ import { Group, Panel, Separator, useGroupRef, usePanelRef, type Layout } from '
 import { Database, Layers, List, MessageSquare, Table2, FileText } from 'lucide-react';
 
 import { AssistantPane } from './components/AssistantPane';
+import { AuthScreen } from './components/AuthScreen';
 import { CommandPalette } from './components/CommandPalette';
 import { DialogHost } from './components/Dialog';
 import { ExplorerPane } from './components/ExplorerPane';
 import { NotebookPane } from './components/NotebookPane';
+import { PageShell } from './components/PageShell';
 import { SourcesPane } from './components/SourcesPane';
 import { StatusBar } from './components/StatusBar';
 import { Toasts } from './components/Toasts';
@@ -16,8 +18,10 @@ import { quit } from './lib/actions';
 import { whenPresent } from './lib/cells';
 import { useHotkeys } from './lib/hotkeys';
 import { api } from './lib/ipc';
+import { pageTitle } from './lib/pages';
 import { useAgent } from './store/agent';
 import { useApp, type PaneId } from './store/app';
+import { useAuth } from './store/auth';
 
 const RAIL = 36;
 const LAYOUT_KEY = 'analyzer-layout-v1';
@@ -59,6 +63,9 @@ export default function App() {
   const init = useApp((s) => s.init);
   const panelCommand = useApp((s) => s.panelCommand);
   const focusRequest = useApp((s) => s.focusRequest);
+  const page = useApp((s) => s.page);
+  const session = useAuth((s) => s.session);
+  const checked = useAuth((s) => s.checked);
   const groupRef = useGroupRef();
   const sourcesRef = usePanelRef();
   const assistantRef = usePanelRef();
@@ -68,19 +75,30 @@ export default function App() {
   const nbName = useApp((s) => s.nb?.name);
   const dirty = useApp((s) => s.nb?.dirty);
   const projectName = useApp((s) => s.project?.name);
+  const accountId = session?.account.id;
+  const inWorkspace = !!session && !page;
 
   useHotkeys();
 
   // The window's title says what is open, and whether it is saved.
   useEffect(() => {
     if (!ready) return;
-    const title = [dirty ? `● ${nbName}` : nbName, projectName, 'Analyzer'].filter(Boolean).join(' — ');
+    const title = !session ? 'Analyzer' : [page ? pageTitle(page) : dirty ? `● ${nbName}` : nbName, projectName, 'Analyzer'].filter(Boolean).join(' — ');
     void getCurrentWindow().setTitle(title).catch(() => undefined);
-  }, [ready, nbName, dirty, projectName]);
+  }, [ready, session, page, nbName, dirty, projectName]);
 
   useEffect(() => {
     void init();
   }, [init]);
+
+  useEffect(() => {
+    void useAuth.getState().init();
+  }, []);
+
+  // Preferences belong to the account, so the ones in effect follow whoever is signed in.
+  useEffect(() => {
+    useApp.getState().showPrefsFor(accountId);
+  }, [accountId]);
 
   // The assistant listens for its own events, and knows what it can talk to.
   useEffect(() => {
@@ -105,13 +123,13 @@ export default function App() {
 
   // Put back the column widths from the last session.
   useEffect(() => {
-    if (!ready) return;
+    if (!ready || !inWorkspace) return;
     const saved = loadLayout();
     if (!saved) return;
     groupRef.current?.setLayout(saved.layout);
     sourcesRef.current?.resize(saved.sources);
     assistantRef.current?.resize(saved.assistant);
-  }, [ready, groupRef, sourcesRef, assistantRef]);
+  }, [ready, inWorkspace, groupRef, sourcesRef, assistantRef]);
 
   // The window was asked to close with unsaved work in it.
   useEffect(() => {
@@ -143,64 +161,81 @@ export default function App() {
     }
   };
 
-  if (!ready) return <div className="boot">Starting…</div>;
+  if (!ready || !checked) return <div className="boot">Starting…</div>;
+
+  // Nobody is signed in: the account's pages are all there is to show.
+  if (!session) {
+    return (
+      <div className="app">
+        <AuthScreen />
+        <Toasts />
+        <DialogHost />
+      </div>
+    );
+  }
 
   return (
     <div className="app">
-      <TopBar />
-      <Group orientation="horizontal" className="cols" groupRef={groupRef} onLayoutChanged={saveLayout}>
-        <Panel
-          id="panel-sources"
-          defaultSize={232}
-          minSize={180}
-          maxSize={420}
-          collapsible
-          collapsedSize={RAIL}
-          groupResizeBehavior="preserve-pixel-size"
-          panelRef={sourcesRef}
-          onResize={(size) => setLeftRail(size.inPixels <= RAIL + 1)}
-        >
-          {leftRail ? (
-            <Rail
-              side="left"
-              items={SECTIONS}
-              onExpand={(id) => {
-                sourcesRef.current?.expand();
-                setSection(id);
-              }}
-            />
-          ) : (
-            <SourcesPane onCollapse={() => sourcesRef.current?.collapse()} focusSection={section} onFocused={() => setSection(null)} />
-          )}
-        </Panel>
-        <Separator className="sep" />
-        <Panel id="panel-notebook" defaultSize={520} minSize={360}>
-          <NotebookPane />
-        </Panel>
-        <Separator className="sep" />
-        <Panel id="panel-explorer" defaultSize={400} minSize={300}>
-          <ExplorerPane />
-        </Panel>
-        <Separator className="sep" />
-        <Panel
-          id="panel-assistant"
-          defaultSize={300}
-          minSize={260}
-          maxSize={480}
-          collapsible
-          collapsedSize={RAIL}
-          groupResizeBehavior="preserve-pixel-size"
-          panelRef={assistantRef}
-          onResize={(size) => setRightRail(size.inPixels <= RAIL + 1)}
-        >
-          {rightRail ? (
-            <Rail side="right" items={[['assistant', 'Assistant', MessageSquare]]} onExpand={() => assistantRef.current?.expand()} />
-          ) : (
-            <AssistantPane onCollapse={() => assistantRef.current?.collapse()} />
-          )}
-        </Panel>
-      </Group>
-      <StatusBar />
+      {page ? (
+        <PageShell page={page} />
+      ) : (
+        <>
+          <TopBar />
+          <Group orientation="horizontal" className="cols" groupRef={groupRef} onLayoutChanged={saveLayout}>
+            <Panel
+              id="panel-sources"
+              defaultSize={232}
+              minSize={180}
+              maxSize={420}
+              collapsible
+              collapsedSize={RAIL}
+              groupResizeBehavior="preserve-pixel-size"
+              panelRef={sourcesRef}
+              onResize={(size) => setLeftRail(size.inPixels <= RAIL + 1)}
+            >
+              {leftRail ? (
+                <Rail
+                  side="left"
+                  items={SECTIONS}
+                  onExpand={(id) => {
+                    sourcesRef.current?.expand();
+                    setSection(id);
+                  }}
+                />
+              ) : (
+                <SourcesPane onCollapse={() => sourcesRef.current?.collapse()} focusSection={section} onFocused={() => setSection(null)} />
+              )}
+            </Panel>
+            <Separator className="sep" />
+            <Panel id="panel-notebook" defaultSize={520} minSize={360}>
+              <NotebookPane />
+            </Panel>
+            <Separator className="sep" />
+            <Panel id="panel-explorer" defaultSize={400} minSize={300}>
+              <ExplorerPane />
+            </Panel>
+            <Separator className="sep" />
+            <Panel
+              id="panel-assistant"
+              defaultSize={300}
+              minSize={260}
+              maxSize={480}
+              collapsible
+              collapsedSize={RAIL}
+              groupResizeBehavior="preserve-pixel-size"
+              panelRef={assistantRef}
+              onResize={(size) => setRightRail(size.inPixels <= RAIL + 1)}
+            >
+              {rightRail ? (
+                <Rail side="right" items={[['assistant', 'Assistant', MessageSquare]]} onExpand={() => assistantRef.current?.expand()} />
+              ) : (
+                <AssistantPane onCollapse={() => assistantRef.current?.collapse()} />
+              )}
+            </Panel>
+          </Group>
+          <StatusBar />
+        </>
+      )}
       <Toasts />
       <DialogHost />
       <CommandPalette />

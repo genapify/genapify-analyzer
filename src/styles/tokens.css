@@ -55,6 +55,17 @@
   --gap: 8px;
   --ctl: 26px;
   --radius: 6px;
+  --fs-xl: 20px;
+  --fs-2xl: 30px;
+  --ctl-lg: 36px;
+  --radius-lg: 10px;
+  /* The colours an avatar can have. White letters are read on all of them. */
+  --av-1: #1e6b4b;
+  --av-2: #2a64a8;
+  --av-3: #5b46b0;
+  --av-4: #a63d73;
+  --av-5: #b4532a;
+  --av-6: #5c574e;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -92,6 +103,12 @@
     --s6: #e2682e;
     --s7: #1fa79e;
     --s8: #e56263;
+    --av-1: #2a7d5a;
+    --av-2: #3a78c2;
+    --av-3: #7460c8;
+    --av-4: #b84f86;
+    --av-5: #b85c32;
+    --av-6: #7a7468;
     color-scheme: dark;
   }
 }
@@ -130,5 +147,11 @@
   --s6: #e2682e;
   --s7: #1fa79e;
   --s8: #e56263;
+  --av-1: #2a7d5a;
+  --av-2: #3a78c2;
+  --av-3: #7460c8;
+  --av-4: #b84f86;
+  --av-5: #b85c32;
+  --av-6: #7a7468;
   color-scheme: dark;
 }

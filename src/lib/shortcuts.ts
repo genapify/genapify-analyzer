@@ -43,6 +43,7 @@ export const SHORTCUTS: ShortcutGroup[] = [
   {
     group: 'View',
     items: [
+      ['Settings', '⌘,'],
       ['Sources', '⌘1'],
       ['Notebook', '⌘2'],
       ['Explorer', '⌘3'],

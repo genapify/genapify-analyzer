@@ -3,9 +3,11 @@
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open, save as saveFile } from '@tauri-apps/plugin-dialog';
 
-import { errorText, useApp } from '../store/app';
+import { useApp } from '../store/app';
+import { useAuth } from '../store/auth';
 import { focusCell } from './cells';
 import { useDialog } from './dialog';
+import { errorText } from './errors';
 import { copyText, toDelimited } from './export';
 import { formatInt } from './format';
 import { api } from './ipc';
@@ -64,7 +66,7 @@ export async function closeTab(index: number): Promise<void> {
 }
 
 /** Asks what to do about notebooks with unsaved changes. Saving is not offered when one has no file. */
-async function askAboutUnsaved(dirty: NotebookTab[], consequence: string): Promise<string> {
+export async function askAboutUnsaved(dirty: NotebookTab[], consequence: string): Promise<string> {
   const unnamed = dirty.some((t) => !t.path);
   const title = dirty.length === 1 ? `${dirty[0].name} has unsaved changes` : `${dirty.length} notebooks have unsaved changes`;
   return useDialog.getState().ask({
@@ -115,6 +117,23 @@ export async function quit(): Promise<void> {
     if (answer === 'save' && !(await app().act(api.saveAll()))) return;
   }
   await getCurrentWindow().destroy();
+}
+
+/** Signs out, after asking about unsaved notebooks. Every open notebook is closed on the way. */
+export async function signOut(): Promise<void> {
+  const dirty = app().nb?.tabs.filter((t) => t.dirty) ?? [];
+  if (dirty.length) {
+    const answer = await askAboutUnsaved(dirty, 'Signing out closes every open notebook.');
+    if (answer === 'cancel') return;
+    if (answer === 'save' && !(await app().act(api.saveAll()))) return;
+  }
+  // From the last tab to the first, so each index is still the tab it was.
+  for (let index = (app().nb?.tabs.length ?? 0) - 1; index >= 0; index--) {
+    if (!(await app().act(api.closeNotebook(index)))) return;
+  }
+  app().closePage();
+  const wrong = await useAuth.getState().signOut();
+  if (wrong) app().toast('error', wrong);
 }
 
 // ---- Cells ----

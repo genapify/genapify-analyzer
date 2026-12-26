@@ -1,9 +1,12 @@
 // Small shared pieces.
 
 import type { ReactNode } from 'react';
+import { Moon, Sun } from 'lucide-react';
 
 import { formatDuration } from '../lib/format';
 import type { Cell, CellState } from '../lib/types';
+import { useDark } from '../lib/useDark';
+import { useApp } from '../store/app';
 
 /** The state mark. Each state has its own shape as well as its own colour. */
 export function Glyph({ state }: { state: CellState }) {
@@ -33,6 +36,18 @@ export function IconButton({ label, onClick, children }: { label: string; onClic
   return (
     <button className="iconbtn" type="button" onClick={onClick} aria-label={label} title={label}>
       {children}
+    </button>
+  );
+}
+
+/** Switches between the light and dark themes, from the theme that is showing. */
+export function ThemeButton() {
+  const dark = useDark();
+  const setPrefs = useApp((s) => s.setPrefs);
+  const label = dark ? 'Switch to light theme' : 'Switch to dark theme';
+  return (
+    <button className="btn icon" type="button" onClick={() => setPrefs({ theme: dark ? 'light' : 'dark' })} aria-label={label} title={label}>
+      {dark ? <Sun size={15} strokeWidth={1.5} /> : <Moon size={15} strokeWidth={1.5} />}
     </button>
   );
 }
