@@ -257,6 +257,9 @@ export function TableView({ name }: { name: string }) {
           </span>
         )}
         <span className="sp" />
+        <button className="link" type="button" onClick={() => ask(tableAttachment(name), 'Make a chart of this table.')}>
+          Chart this
+        </button>
         <button className="link" type="button" onClick={() => ask(tableAttachment(name), 'What is in this table?')}>
           Ask about this table
         </button>

@@ -784,6 +784,76 @@ async function main() {
     });
   });
 
+  await step('agent-chart', async () => {
+    // The assistant adds a chart. The cell has to draw, not just exist.
+    const before = useApp.getState().nb?.cells.length ?? 0;
+    const textarea = document.querySelector<HTMLTextAreaElement>('#panel-assistant textarea');
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+    setter?.call(textarea!, 'Chart sales by region.');
+    textarea!.dispatchEvent(new Event('input', { bubbles: true }));
+    await sleep(150);
+    document.querySelector<HTMLElement>('#panel-assistant .composer .btn.primary')?.click();
+
+    const card = await until('the approval', () => document.querySelector('#panel-assistant .approval'), 20000);
+    await send('agent-chart-approval', { card: text(card) });
+    byText('#panel-assistant .approval-actions .btn', 'Do it')?.click();
+    await until('the answer', () => {
+      const messages = useAgent.getState().messages;
+      const last = messages[messages.length - 1];
+      return last && last.role === 'assistant' && last.text ? last : null;
+    }, 20000);
+    await sleep(600);
+
+    const after = useApp.getState().nb?.cells.length ?? 0;
+    const chartCell = useApp.getState().nb?.cells[after - 1];
+    const figure = document.querySelector('#cell-' + (chartCell?.id ?? '') + ' .fig');
+    await send('agent-chart', {
+      before,
+      after,
+      kind: chartCell?.kind,
+      chart: chartCell?.chart ?? null,
+      drew: !!figure,
+      canvas: !!figure?.querySelector('canvas'),
+      error: text(figure?.parentElement?.querySelector('.error-text') ?? null),
+    });
+
+    // Re-run the cell the chart reads, and see the chart follow it.
+    await useApp.getState().act(api.runCell('c1'));
+    await until('the run to finish', () => !useApp.getState().nb?.running, 20000);
+    await sleep(800);
+    const cell = useApp.getState().nb?.cells[after - 1];
+    await send('agent-chart-rerun', {
+      state: cell?.state,
+      drew: !!document.querySelector('#cell-' + (cell?.id ?? '') + ' .fig canvas'),
+    });
+  });
+
+  await step('agent-chart-bad', async () => {
+    // A chart that names a column the table does not have is refused, and the
+    // assistant is told what the columns are.
+    const before = useApp.getState().nb?.cells.length ?? 0;
+    const textarea = document.querySelector<HTMLTextAreaElement>('#panel-assistant textarea');
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+    setter?.call(textarea!, 'Chart sales by revenu.');
+    textarea!.dispatchEvent(new Event('input', { bubbles: true }));
+    await sleep(150);
+    document.querySelector<HTMLElement>('#panel-assistant .composer .btn.primary')?.click();
+
+    await until('the approval', () => document.querySelector('#panel-assistant .approval'), 20000);
+    byText('#panel-assistant .approval-actions .btn', 'Do it')?.click();
+    await until('the answer', () => {
+      const messages = useAgent.getState().messages;
+      const last = messages[messages.length - 1];
+      return last && last.role === 'assistant' && last.text ? last : null;
+    }, 20000);
+    await sleep(400);
+    await send('agent-chart-bad', {
+      before,
+      after: useApp.getState().nb?.cells.length ?? 0,
+      messages: useAgent.getState().messages.map((m) => ({ role: m.role, text: m.text })),
+    });
+  });
+
   await step('theme', async () => {
     document.querySelector<HTMLElement>('[aria-label="Switch to dark theme"]')?.click();
     await sleep(300);

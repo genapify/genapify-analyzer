@@ -666,6 +666,26 @@ pub fn set_name(state: &AppState, id: &str, name: &str) -> Cmd<NotebookView> {
     Ok(state.view())
 }
 
+/// Adds a chart cell with its chart already in it, so that one undo takes it away again.
+pub fn add_chart_cell(state: &AppState, after: Option<&str>, chart: ChartSpec) -> Cmd<NotebookView> {
+    let mut ws = state.ws.lock().unwrap();
+    let nb = ws.notebook();
+    let doc = Doc::of(&nb.nb);
+    let at = after
+        .and_then(|a| nb.index_of(a))
+        .map(|index| index + 1)
+        .unwrap_or(nb.nb.cells.len());
+    let mut cell = Cell::new(uuid::Uuid::new_v4().to_string(), CellKind::Chart, String::new(), String::new());
+    cell.chart = Some(chart);
+    cell.analyze_chart();
+    nb.nb.cells.insert(at, cell);
+    nb.dirty = true;
+    nb.refresh();
+    nb.history.record(doc, Change::Add, None);
+    drop(ws);
+    Ok(state.view())
+}
+
 #[tauri::command]
 pub fn cell_set_chart(state: S, id: String, chart: ChartSpec) -> Cmd<NotebookView> {
     set_chart(state.inner(), &id, chart)

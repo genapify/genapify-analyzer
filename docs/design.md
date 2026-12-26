@@ -76,7 +76,7 @@ The conversation, in the fourth column. It answers in prose, rendered as markdow
 
 - **Context chips.** Above the composer, the things the user pointed at: a cell, a group of cells, a table, the notebook. A chip points at something; the assistant fetches it from the backend when it wants it, so nothing is copied into the conversation.
 - **Help buttons.** The notebook offers a way to ask about the thing under the pointer: a button in the cell header, a link under an error, a button in the selection bar, and a link under a table. Each attaches a chip, opens the composer and starts the question off.
-- **Tools.** A card appears while the assistant reads something.
+- **Tools.** A card appears while the assistant reads something. A chart it writes is a chart cell like any other: it draws itself from the table, in the same colours, and it follows that table when the cell behind it re-runs.
 - **Approval.** Every operation the assistant wants to do is shown before it happens, with what it is about to do. The user allows it or does not. The setting offers three modes: ask for every operation, ask only before changes, or allow everything.
 - **Settings.** The model, and the key, which lives in the operating system's keychain.
 

@@ -248,6 +248,31 @@ const RUN_CELLS: ToolSpec = ToolSpec {
     writes: true,
 };
 
+const ADD_CHART: ToolSpec = ToolSpec {
+    name: "add_chart",
+    label: "Add chart",
+    description: "Add a chart to the notebook. The chart reads a table, so the table has to exist and the columns have to be that table's own. Look at the table first with describe_table.",
+    parameters: r#"{
+        "type": "object",
+        "properties": {
+            "source": { "type": "string", "description": "The table the chart reads." },
+            "mark": { "type": "string", "description": "bar, line, point or area." },
+            "x": { "type": "string", "description": "The column on the x axis." },
+            "y": { "type": "string", "description": "The column on the y axis. Not needed when the aggregate is count." },
+            "color": { "type": "string", "description": "The column that gives each series its colour." },
+            "aggregate": { "type": "string", "description": "none, sum, avg, count, median, min or max." },
+            "time_unit": { "type": "string", "description": "day, week, month, quarter or year, for a time column." },
+            "title": { "type": "string", "description": "The chart's title." },
+            "sort": { "type": "string", "description": "none, value_desc, value_asc or label." },
+            "horizontal": { "type": "boolean", "description": "Whether the bars lie down." },
+            "stacked": { "type": "boolean", "description": "Whether the series are stacked." },
+            "after": { "type": "string", "description": "The id of the cell to put it after. Put it last when this is left out." }
+        },
+        "required": ["source", "mark", "x"]
+    }"#,
+    writes: true,
+};
+
 const WRITE_FILE: ToolSpec = ToolSpec {
     name: "write_file",
     label: "Write file",
@@ -263,7 +288,7 @@ const WRITE_FILE: ToolSpec = ToolSpec {
     writes: true,
 };
 
-const ALL: [ToolSpec; 15] = [
+const ALL: [ToolSpec; 16] = [
     LIST_CONTEXT,
     DESCRIBE_TABLE,
     PROFILE_TABLE,
@@ -277,6 +302,7 @@ const ALL: [ToolSpec; 15] = [
     DELETE_CELL,
     RENAME_CELL,
     SET_CHART,
+    ADD_CHART,
     RUN_CELLS,
     WRITE_FILE,
 ];
@@ -396,6 +422,7 @@ pub async fn run(state: &Arc<AppState>, name: &str, arguments: &Value) -> Result
         "delete_cell" => delete_cell(state, arguments),
         "rename_cell" => rename_cell(state, arguments),
         "set_chart" => set_chart(state, arguments),
+        "add_chart" => add_chart(state, arguments),
         "run_cells" => run_cells(state, arguments).await,
         "write_file" => write_file(state, arguments),
         other => Err(format!("there is no tool called {other}")),
@@ -689,9 +716,32 @@ fn set_chart(state: &Arc<AppState>, arguments: &Value) -> Result<(String, Value)
     let id = arguments.get("id").and_then(|v| v.as_str()).ok_or("which cell?")?;
     let spec = arguments.get("spec").cloned().ok_or("what should the chart be?")?;
     let chart: ChartSpec = serde_json::from_value(spec).map_err(|e| format!("that is not a chart: {e}"))?;
+    check_chart(state, &chart)?;
     crate::commands::set_chart(state, id, chart)?;
     state.emit();
     Ok((format!("Cell {id} now holds that chart."), json!({ "id": id })))
+}
+
+/// Adds a chart cell with its chart in it.
+fn add_chart(state: &Arc<AppState>, arguments: &Value) -> Result<(String, Value), String> {
+    let spec = chart_spec(arguments)?;
+    check_chart(state, &spec)?;
+    let after = arguments.get("after").and_then(|v| v.as_str());
+    let view = crate::commands::add_chart_cell(state, after, spec.clone())?;
+    state.emit();
+    let number = view
+        .cells
+        .iter()
+        .position(|c| c.cell.chart.as_ref() == Some(&spec))
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    Ok((
+        format!(
+            "Added a chart on cell {number}: a {} of {} by {}.",
+            spec.mark, spec.source, spec.x
+        ),
+        json!({ "number": number, "source": spec.source, "x": spec.x }),
+    ))
 }
 
 /// Runs cells and waits for the run to finish.
@@ -773,6 +823,88 @@ fn quote_name(name: &str) -> String {
         .join(".")
 }
 
+/// The chart the arguments describe.
+fn chart_spec(arguments: &Value) -> Result<ChartSpec, String> {
+    let text = |key: &str| arguments.get(key).and_then(|v| v.as_str()).map(str::to_string);
+    let source = text("source").ok_or("which table should the chart read?")?;
+    let x = text("x").ok_or("which column goes on the x axis?")?;
+    let y = text("y").filter(|value| !value.is_empty());
+    Ok(ChartSpec {
+        source,
+        mark: text("mark").unwrap_or_else(|| "bar".to_string()),
+        x,
+        y,
+        color: text("color").filter(|value| !value.is_empty()),
+        aggregate: text("aggregate").unwrap_or_else(|| "none".to_string()),
+        time_unit: text("time_unit").filter(|value| !value.is_empty() && value != "none"),
+        title: text("title").filter(|value| !value.is_empty()),
+        sort: text("sort").unwrap_or_else(|| "none".to_string()),
+        horizontal: arguments.get("horizontal").and_then(|v| v.as_bool()).unwrap_or(false),
+        stacked: arguments.get("stacked").and_then(|v| v.as_bool()).unwrap_or(true),
+    })
+}
+
+/// Checks that a chart would actually draw.
+fn check_chart(state: &AppState, spec: &ChartSpec) -> Result<(), String> {
+    if !["bar", "line", "point", "area"].contains(&spec.mark.as_str()) {
+        return Err(format!("{} is not a mark; use bar, line, point or area", spec.mark));
+    }
+    if !["none", "sum", "avg", "count", "median", "min", "max"].contains(&spec.aggregate.as_str()) {
+        return Err(format!(
+            "{} is not an aggregate; use none, sum, avg, count, median, min or max",
+            spec.aggregate
+        ));
+    }
+    if let Some(unit) = &spec.time_unit {
+        if !["day", "week", "month", "quarter", "year"].contains(&unit.as_str()) {
+            return Err(format!("{unit} is not a time unit; use day, week, month, quarter or year"));
+        }
+    }
+    if !["none", "value_desc", "value_asc", "label"].contains(&spec.sort.as_str()) {
+        return Err(format!(
+            "{} is not an order; use none, value_desc, value_asc or label",
+            spec.sort
+        ));
+    }
+
+    let info = state
+        .engine
+        .table_info(&spec.source)
+        .map_err(|_| format!("there is no table called {}", spec.source))?;
+    let columns: Vec<&str> = info.columns.iter().map(|column| column.name.as_str()).collect();
+    if !columns.contains(&spec.x.as_str()) {
+        return Err(format!(
+            "{} has no column called {}; its columns are: {}",
+            spec.source,
+            spec.x,
+            columns.join(", ")
+        ));
+    }
+    match &spec.y {
+        Some(y) if !columns.contains(&y.as_str()) => {
+            return Err(format!(
+                "{} has no column called {y}; its columns are: {}",
+                spec.source,
+                columns.join(", ")
+            ));
+        }
+        None if spec.aggregate != "count" => {
+            return Err("the chart needs a column on the y axis, or an aggregate of count".to_string());
+        }
+        _ => {}
+    }
+    if let Some(color) = &spec.color {
+        if !columns.contains(&color.as_str()) {
+            return Err(format!(
+                "{} has no column called {color}; its columns are: {}",
+                spec.source,
+                columns.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// A path inside the project folder. Anything that tries to leave is refused.
 fn project_file(state: &AppState, path: &str) -> Result<std::path::PathBuf, String> {
     let project = state.ws.lock().unwrap().project.clone();
@@ -846,6 +978,84 @@ fn rows_as_text(schema: &SchemaRef, batches: &[RecordBatch], limit: usize) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Mutex, OnceLock};
+
+    use crate::engine::Engine;
+    use crate::session::Workspace;
+    use crate::sidecar::PythonInfo;
+
+    fn state() -> AppState {
+        let engine = Arc::new(Engine::new().unwrap());
+        engine
+            .execute("CREATE TABLE sales AS SELECT * FROM (VALUES (1, 'North', 10.5), (2, 'West', 20.0)) t(id, region, amount)")
+            .unwrap();
+        AppState {
+            engine,
+            ws: Mutex::new(Workspace::default()),
+            sidecar: OnceLock::new(),
+            agent: OnceLock::new(),
+            run_seq: std::sync::atomic::AtomicU64::new(0),
+            run_done: Arc::new(tokio::sync::Notify::new()),
+            python: Mutex::new(PythonInfo::default()),
+            notify: Box::new(|_| {}),
+            data_addr: String::new(),
+            setting_up: AtomicBool::new(false),
+        }
+    }
+
+    fn chart(x: &str, y: Option<&str>, aggregate: &str) -> ChartSpec {
+        ChartSpec {
+            source: "sales".to_string(),
+            mark: "bar".to_string(),
+            x: x.to_string(),
+            y: y.map(str::to_string),
+            color: None,
+            aggregate: aggregate.to_string(),
+            time_unit: None,
+            title: None,
+            sort: "none".to_string(),
+            horizontal: false,
+            stacked: true,
+        }
+    }
+
+    #[test]
+    fn a_chart_of_the_columns_that_are_there_is_allowed() {
+        let state = state();
+        check_chart(&state, &chart("region", Some("amount"), "sum")).expect("the chart is fine");
+    }
+
+    #[test]
+    fn a_chart_that_names_a_column_the_table_does_not_have_is_refused() {
+        let state = state();
+        let error = check_chart(&state, &chart("revenu", Some("amount"), "sum")).unwrap_err();
+        assert!(error.contains("revenu"), "the error names the column: {error}");
+        assert!(error.contains("id, region, amount"), "the error lists the columns: {error}");
+    }
+
+    #[test]
+    fn a_chart_with_no_table_is_refused() {
+        let state = state();
+        let mut spec = chart("region", Some("amount"), "sum");
+        spec.source = "nothing".to_string();
+        assert!(check_chart(&state, &spec).unwrap_err().contains("nothing"));
+    }
+
+    #[test]
+    fn a_chart_needs_a_y_column_unless_it_counts() {
+        let state = state();
+        assert!(check_chart(&state, &chart("region", None, "none")).is_err());
+        check_chart(&state, &chart("region", None, "count")).expect("counting needs no column");
+    }
+
+    #[test]
+    fn a_chart_with_a_mark_that_is_not_one_is_refused() {
+        let state = state();
+        let mut spec = chart("region", Some("amount"), "sum");
+        spec.mark = "pie".to_string();
+        assert!(check_chart(&state, &spec).unwrap_err().contains("pie"));
+    }
 
     #[test]
     fn the_catalog_is_well_formed() {

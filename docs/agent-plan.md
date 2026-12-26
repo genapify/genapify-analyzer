@@ -448,10 +448,11 @@ already exist (`table_info`, `table_profile`, `table_fetch`). `query` is new
 | `rename_cell` | `id`, `name` | renames a SQL cell's result |
 | `run_cells` | `ids` | runs cells and their dependents, and waits for the result |
 | `set_chart` | `id`, `spec` | writes a `ChartSpec` onto a chart cell |
+| `add_chart` | the chart, plus `after` | adds a chart cell with its chart already in it, so one undo takes it away again |
 | `write_file` | `path`, `contents` | exports a result to a file in the project |
 
 The read tools are `list_context`, `describe_table`, `profile_table`,
-`preview_table`, `query`, `read_cell`, `list_files` and `read_file`. Fifteen in
+`preview_table`, `query`, `read_cell`, `list_files` and `read_file`. Sixteen in
 all. `query` takes only `SELECT` and `WITH`, one statement at a time, capped
 at 200 rows, and stopped after ten seconds.
 
@@ -947,13 +948,19 @@ edit comes back to the model without the cell being created.
 
 ### Phase 4 — Charts and visualisation
 
-*Charts are the point of the app; the agent must produce them well.*
+*Charts are the point of the app; the agent must produce them well.* (Built.)
 
 - The agent writes `ChartSpec` values, so it must know the spec's vocabulary
   and the column names. `describe_table` supplies both; the system prompt
-  supplies the spec's shape.
-- `set_chart` validates the spec against the source table's columns before
-  writing, and reports a clear error rather than producing an empty chart.
+  supplies the spec's shape — the marks, when to aggregate, what `color` and
+  `time_unit` are for.
+- `set_chart` and `add_chart` check the chart against the source table before
+  writing: the mark, the aggregate, the order and the time unit have to be
+  ones the app knows, and every column has to be a column of that table. When
+  it is not, the tool says which column is missing and lists the ones that are
+  there, so the assistant can correct itself.
+- `add_chart` puts the chart in the cell as it creates it, so the chart costs
+  one approval and one undo, not two.
 - Affordances from the UI into the agent: "Ask the agent to chart this" on a
   pinned table, "Explain this cell" on a cell.
 - The charts the agent builds use the same renderer and the same palette as
@@ -962,6 +969,9 @@ edit comes back to the model without the cell being created.
 
 **Done when** the agent's chart is visually identical to one built by hand in
 the Explorer, including in dark mode, and updates when its source cell re-runs.
+(Checked: the assistant's chart draws, it follows its source cell when that
+cell re-runs, and a chart naming a column the table does not have is refused
+without creating anything.)
 
 ### Phase 5 — Context and ergonomics
 
