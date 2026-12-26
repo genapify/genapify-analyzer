@@ -21,6 +21,7 @@ duckdb = { version = "1.20001.0", features = ["bundled", "parquet", "json", "vta
 arrow-ipc = "60"
 sqlparser = { version = "0.64", features = ["visitor"] }
 uuid = { version = "1", features = ["v4"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "macros", "time"] }
 
 # DuckDB is unusable unoptimised, so build it optimised even in debug builds.

@@ -2,6 +2,7 @@ import { Fragment, useState } from 'react';
 import { ArrowDown, ArrowUp, Plus, X } from 'lucide-react';
 
 import * as actions from '../lib/actions';
+import { ask, cellsAttachment } from '../lib/ask';
 import { api } from '../lib/ipc';
 import { KIND_LABEL, type CellKind } from '../lib/types';
 import { useCellDrag } from '../lib/useCellDrag';
@@ -132,6 +133,10 @@ export function NotebookPane() {
       {picked.length > 1 && (
         <div className="bulkbar" role="toolbar" aria-label={`${picked.length} cells selected`}>
           <span className="num">{picked.length} cells</span>
+          <button className="btn" type="button" onClick={() => ask(cellsAttachment(pickedIds), 'What do these cells do together?')}>
+            Ask about these
+          </button>
+          <span className="sep" />
           <button className="btn" type="button" onClick={() => void actions.runCells(pickedIds)}>
             Run
           </button>

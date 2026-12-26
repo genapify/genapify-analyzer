@@ -6,6 +6,7 @@
 import { api } from '../lib/ipc';
 import { assignSeries } from '../lib/series';
 import type { CellKind } from '../lib/types';
+import { useAgent } from '../store/agent';
 import { useApp } from '../store/app';
 
 const errors: string[] = [];
@@ -645,6 +646,142 @@ async function main() {
       await sleep(300);
       await send(`stop-${kind}`, { head: text(cell()?.querySelector('.cellhead') ?? null), error: text(cell()?.querySelector('.cellerror') ?? null), status: text(document.querySelector('.status')) });
     }
+  });
+
+  await step('agent', async () => {
+    // The assistant pane, its status, and the help button in a cell header.
+    const pane = document.querySelector<HTMLElement>('#panel-assistant');
+    const status = text(pane?.querySelector('.agentstate') ?? null);
+    await send('agent-status', { status, state: useAgent.getState().status?.state ?? null });
+
+    const askButton = document.querySelector<HTMLElement>('#cell-c1 button[aria-label="Ask about this cell"]');
+    await send('agent-button', { found: !!askButton });
+    askButton?.click();
+    await sleep(200);
+    const chip = pane?.querySelector('.chips.attached .chip');
+    await send('agent-ask', {
+      chip: text(chip ?? null),
+      draft: useAgent.getState().draft,
+      attached: useAgent.getState().attached.map((a) => a.label),
+      focused: document.activeElement?.tagName,
+    });
+
+    // The chip comes off again.
+    const remove = pane?.querySelector<HTMLElement>('.chips.attached .chip button');
+    remove?.click();
+    await sleep(150);
+    await send('agent-detach', { attached: useAgent.getState().attached.length });
+  });
+
+  await step('agent-turn', async () => {
+    // A whole turn: the message goes out, the assistant calls a tool, and the
+    // answer comes back as text.
+    const textarea = document.querySelector<HTMLTextAreaElement>('#panel-assistant textarea');
+    if (!textarea) {
+      await send('agent-turn', { error: 'no composer' });
+      return;
+    }
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+    setter?.call(textarea, 'What is in the sales table?');
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    await sleep(150);
+    document.querySelector<HTMLElement>('#panel-assistant .composer .btn.primary')?.click();
+
+    await until('the answer', () => {
+      const messages = useAgent.getState().messages;
+      const last = messages[messages.length - 1];
+      return last && last.role === 'assistant' && last.text ? last : null;
+    }, 20000);
+    await send('agent-turn', {
+      messages: useAgent.getState().messages.map((m) => ({ role: m.role, text: m.text })),
+      tools: useAgent.getState().tools.map((t) => t.name),
+    });
+  });
+
+  await step('agent-write', async () => {
+    // The assistant asks to add a cell. Nothing happens until the user says yes.
+    const before = useApp.getState().nb?.cells.length ?? 0;
+    const textarea = document.querySelector<HTMLTextAreaElement>('#panel-assistant textarea');
+    if (!textarea) {
+      await send('agent-write', { error: 'no composer' });
+      return;
+    }
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+    setter?.call(textarea, 'Add a cell that selects one.');
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    await sleep(150);
+    document.querySelector<HTMLElement>('#panel-assistant .composer .btn.primary')?.click();
+
+    const card = await until('the approval', () => document.querySelector('#panel-assistant .approval'), 20000);
+    await send('agent-approval', { card: text(card) });
+    const during = useApp.getState().nb?.cells.length ?? 0;
+
+    byText('#panel-assistant .approval-actions .btn', 'Do it')?.click();
+    await until('the answer', () => {
+      const messages = useAgent.getState().messages;
+      const last = messages[messages.length - 1];
+      return last && last.role === 'assistant' && last.text ? last : null;
+    }, 20000);
+    await sleep(300);
+    const after = useApp.getState().nb?.cells.length ?? 0;
+    await send('agent-write', {
+      before,
+      during,
+      after,
+      lastCell: useApp.getState().nb?.cells[after - 1]?.source ?? null,
+      messages: useAgent.getState().messages.map((m) => ({ role: m.role, text: m.text })),
+    });
+  });
+
+  await step('agent-refuse', async () => {
+    // The same again, but the user says no. Nothing should change.
+    const before = useApp.getState().nb?.cells.length ?? 0;
+    const textarea = document.querySelector<HTMLTextAreaElement>('#panel-assistant textarea');
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+    setter?.call(textarea!, 'Add another cell.');
+    textarea!.dispatchEvent(new Event('input', { bubbles: true }));
+    await sleep(150);
+    document.querySelector<HTMLElement>('#panel-assistant .composer .btn.primary')?.click();
+
+    await until('the approval', () => document.querySelector('#panel-assistant .approval'), 20000);
+    byText('#panel-assistant .approval-actions .btn', "Don't do it")?.click();
+    await until('the answer', () => {
+      const messages = useAgent.getState().messages;
+      const last = messages[messages.length - 1];
+      return last && last.role === 'assistant' && last.text ? last : null;
+    }, 20000);
+    await sleep(300);
+    const after = useApp.getState().nb?.cells.length ?? 0;
+    await send('agent-refuse', {
+      before,
+      after,
+      messages: useAgent.getState().messages.map((m) => ({ role: m.role, text: m.text })),
+    });
+  });
+
+  await step('agent-run', async () => {
+    // The assistant asks to run a cell, and waits for the run to finish.
+    const textarea = document.querySelector<HTMLTextAreaElement>('#panel-assistant textarea');
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+    setter?.call(textarea!, 'Run the first cell.');
+    textarea!.dispatchEvent(new Event('input', { bubbles: true }));
+    await sleep(150);
+    document.querySelector<HTMLElement>('#panel-assistant .composer .btn.primary')?.click();
+
+    await until('the approval', () => document.querySelector('#panel-assistant .approval'), 20000);
+    byText('#panel-assistant .approval-actions .btn', 'Do it')?.click();
+    await until('the answer', () => {
+      const messages = useAgent.getState().messages;
+      const last = messages[messages.length - 1];
+      return last && last.role === 'assistant' && last.text ? last : null;
+    }, 30000);
+    await sleep(400);
+    const cell = useApp.getState().nb?.cells[0];
+    await send('agent-run', {
+      state: cell?.state,
+      head: text(cell ? document.querySelector('#cell-c1 .cellhead') : null),
+      messages: useAgent.getState().messages.map((m) => ({ role: m.role, text: m.text })),
+    });
   });
 
   await step('theme', async () => {

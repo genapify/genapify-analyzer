@@ -1,7 +1,8 @@
 import { memo, useState } from 'react';
-import { ChevronDown, ChevronRight, GripVertical, MoreHorizontal, Play, Square } from 'lucide-react';
+import { ChevronDown, ChevronRight, CircleQuestionMark, GripVertical, MoreHorizontal, Play, Square } from 'lucide-react';
 
 import * as actions from '../lib/actions';
+import { ask, cellAttachment, cellQuestion } from '../lib/ask';
 import { enterCell, focusCellAt } from '../lib/cells';
 import { api } from '../lib/ipc';
 import { KIND_LABEL, type Cell } from '../lib/types';
@@ -179,13 +180,29 @@ function CellViewImpl({ cell, index, dragging, onDragStart }: Props) {
             {running ? <Square size={12} strokeWidth={2} /> : <Play size={13} strokeWidth={2} />}
           </button>
         )}
+        <button
+          className="iconbtn hover-only"
+          type="button"
+          aria-label="Ask about this cell"
+          title="Ask about this cell"
+          onClick={() => ask(cellAttachment(cell, index), cellQuestion(cell))}
+        >
+          <CircleQuestionMark size={13} strokeWidth={1.5} />
+        </button>
         <button className="iconbtn hover-only grip" type="button" tabIndex={-1} aria-label="Drag to reorder" title="Drag to reorder" onPointerDown={(e) => onDragStart(cell.id, e)}>
           <GripVertical size={13} strokeWidth={1.5} />
         </button>
         <Menu label="Cell actions" triggerClassName="iconbtn hover-only" trigger={<MoreHorizontal size={14} strokeWidth={1.5} />} items={items} />
       </header>
 
-      {cell.error && <div className="cellerror">{cell.error}</div>}
+      {cell.error && (
+        <div className="cellerror">
+          <span>{cell.error}</span>
+          <button className="link" type="button" onClick={() => ask(cellAttachment(cell, index), 'How do I fix this?')}>
+            Ask about this error
+          </button>
+        </div>
+      )}
 
       {cell.kind === 'markdown' ? (
         <MarkdownView cell={cell} />

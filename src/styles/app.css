@@ -570,6 +570,12 @@ button.row:hover,
   transform: translateX(-50%);
   white-space: nowrap;
 }
+.bulkbar .sep {
+  width: 1px;
+  height: 16px;
+  margin: 0 2px;
+  background: var(--line-2);
+}
 .bulkbar > span {
   margin-right: 4px;
   font-size: var(--fs-sm);
@@ -923,6 +929,10 @@ button.cname:hover {
   color: var(--error);
 }
 .cellerror {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
   padding: 6px 12px;
   border-bottom: 1px solid var(--line);
   font-size: var(--fs-sm);
@@ -1822,4 +1832,91 @@ button.chip:hover {
   .cell {
     transition: none;
   }
+}
+
+/* The assistant */
+
+.agentstate {
+  font-size: var(--fs-xs);
+  color: var(--ink-3);
+}
+.agentstate.online {
+  color: var(--accent);
+}
+.agentstate.error {
+  color: var(--error);
+}
+.agentempty {
+  padding: 12px;
+}
+.agentempty p {
+  margin: 0 0 6px;
+}
+.agenttext {
+  padding: 0;
+}
+.agenttext > :first-child {
+  margin-top: 0;
+}
+.agenttext > :last-child {
+  margin-bottom: 0;
+}
+.msg.error {
+  background: none;
+  border: 1px solid var(--error);
+  color: var(--error);
+}
+.toolcard {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 8px;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--page);
+  font-size: var(--fs-xs);
+  color: var(--ink-3);
+}
+.toolname {
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+  color: var(--ink-2);
+}
+.approval {
+  margin: 0 0 8px;
+  padding: 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  background: var(--page);
+}
+.approval-head {
+  margin-bottom: 6px;
+}
+.approval-args {
+  margin: 0 0 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--chrome);
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.approval-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.agent-composer {
+  flex-direction: column;
+  gap: 6px;
+}
+.chips.attached {
+  padding: 0 2px;
+}
+.composer-row {
+  display: flex;
+  gap: 6px;
 }

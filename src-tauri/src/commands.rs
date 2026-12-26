@@ -8,6 +8,9 @@ use std::sync::Arc;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::agent::{self};
+use crate::agent_events;
+use crate::agent_tools;
 use crate::engine::{self, CatalogItem, ChartSpec, ColumnInfo, ColumnProfile, TableInfo, TableQuery};
 use crate::history::{Change, Doc};
 use crate::notebook::{mark_stale, next_name, Cell, CellKind, CellOutputs, CellState, Notebook, NotebookView};
@@ -61,11 +64,21 @@ fn remember_project(app: &AppHandle, path: &str) -> Vec<String> {
     let mut recent = vec![path.to_string()];
     recent.extend(recent_projects(app).into_iter().filter(|p| p != path));
     recent.truncate(8);
-    if let Ok(dir) = app.path().app_data_dir() {
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join("settings.json"), serde_json::json!({ "project": path, "recent": recent }).to_string());
-    }
+    write_settings(app, serde_json::json!({ "project": path, "recent": recent }));
     recent
+}
+
+/// Writes the settings file, keeping the parts this call does not mention.
+pub fn write_settings(app: &AppHandle, changes: serde_json::Value) {
+    let Ok(dir) = app.path().app_data_dir() else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    let mut settings = read_settings(app);
+    if let (Some(settings), Some(changes)) = (settings.as_object_mut(), changes.as_object()) {
+        for (key, value) in changes {
+            settings.insert(key.clone(), value.clone());
+        }
+    }
+    let _ = std::fs::write(dir.join("settings.json"), settings.to_string());
 }
 
 #[tauri::command]
@@ -626,23 +639,28 @@ pub async fn analyze_python(state: Arc<AppState>) {
 
 #[tauri::command]
 pub fn cell_set_name(state: S, id: String, name: String) -> Cmd<NotebookView> {
-    if !engine::is_identifier(&name) {
+    set_name(state.inner(), &id, &name)
+}
+
+/// Renames the result of a SQL cell.
+pub fn set_name(state: &AppState, id: &str, name: &str) -> Cmd<NotebookView> {
+    if !engine::is_identifier(name) {
         return Err("a name starts with a letter or underscore and holds only letters, digits and underscores".to_string());
     }
     let mut ws = state.ws.lock().unwrap();
     let nb = ws.notebook();
-    let Some(index) = nb.index_of(&id) else { return Err("no such cell".to_string()) };
+    let Some(index) = nb.index_of(id) else { return Err("no such cell".to_string()) };
     if nb.nb.cells[index].kind != CellKind::Sql {
         return Err("only SQL cells can be renamed".to_string());
     }
     if nb.nb.cells[index].name != name {
         let doc = Doc::of(&nb.nb);
-        nb.nb.cells[index].name = name;
+        nb.nb.cells[index].name = name.to_string();
         nb.nb.cells[index].analyze_sql();
         nb.dirty = true;
         nb.refresh();
-        mark_stale(&mut nb.nb.cells, &nb.graph, &id, "renamed");
-        nb.history.record(doc, Change::Name, Some(id));
+        mark_stale(&mut nb.nb.cells, &nb.graph, id, "renamed");
+        nb.history.record(doc, Change::Name, Some(id.to_string()));
     }
     drop(ws);
     Ok(state.view())
@@ -650,9 +668,14 @@ pub fn cell_set_name(state: S, id: String, name: String) -> Cmd<NotebookView> {
 
 #[tauri::command]
 pub fn cell_set_chart(state: S, id: String, chart: ChartSpec) -> Cmd<NotebookView> {
+    set_chart(state.inner(), &id, chart)
+}
+
+/// Puts a chart on a chart cell.
+pub fn set_chart(state: &AppState, id: &str, chart: ChartSpec) -> Cmd<NotebookView> {
     let mut ws = state.ws.lock().unwrap();
     let nb = ws.notebook();
-    let Some(index) = nb.index_of(&id) else { return Err("no such cell".to_string()) };
+    let Some(index) = nb.index_of(id) else { return Err("no such cell".to_string()) };
     if nb.nb.cells[index].kind != CellKind::Chart {
         return Err("not a chart cell".to_string());
     }
@@ -662,8 +685,8 @@ pub fn cell_set_chart(state: S, id: String, chart: ChartSpec) -> Cmd<NotebookVie
         nb.nb.cells[index].analyze_chart();
         nb.dirty = true;
         nb.refresh();
-        mark_stale(&mut nb.nb.cells, &nb.graph, &id, "edited");
-        nb.history.record(doc, Change::Chart, Some(id));
+        mark_stale(&mut nb.nb.cells, &nb.graph, id, "edited");
+        nb.history.record(doc, Change::Chart, Some(id.to_string()));
     }
     drop(ws);
     Ok(state.view())
@@ -1162,4 +1185,117 @@ mod tests {
         assert!(notebook_file("a/b").is_err());
         assert!(notebook_file(".hidden").is_err());
     }
+}
+
+// ---- The assistant ----
+
+/// What the pane needs to know about the assistant.
+#[tauri::command]
+pub fn agent_status(state: S) -> agent::AgentStatus {
+    state.agent.get().map(|agent| agent.status()).unwrap_or_default()
+}
+
+/// The assistant's settings: which provider and model it talks to.
+#[tauri::command]
+pub fn agent_settings_get(app: AppHandle) -> agent::AgentSettings {
+    read_settings(&app)
+        .get("agent")
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or_default()
+}
+
+/// Points the assistant at a model. The key is not here; it lives in the keychain.
+#[tauri::command]
+pub fn agent_settings_set(app: AppHandle, state: S, settings: agent::AgentSettings) -> agent::AgentSettings {
+    write_settings(&app, serde_json::json!({ "agent": settings }));
+    if let Some(agent) = state.agent.get() {
+        agent.set_permission(&settings.permission);
+    }
+    settings
+}
+
+/// Stores the API key in the operating system's keychain.
+#[tauri::command]
+pub fn agent_key_set(provider: String, key: String) -> Cmd<()> {
+    agent::set_key(&provider, &key)
+}
+
+/// Forgets the API key.
+#[tauri::command]
+pub fn agent_key_delete(provider: String) -> Cmd<()> {
+    agent::delete_key(&provider)
+}
+
+/// Whether there is a key for a provider. The key itself never leaves the keychain.
+#[tauri::command]
+pub fn agent_key_has(provider: String) -> bool {
+    agent::has_key(&provider)
+}
+
+/// Sends a message to the assistant and returns the id of the turn.
+#[tauri::command]
+pub fn agent_prompt(app: AppHandle, state: S, text: String, attachments: Vec<agent::AgentAttachment>) -> Cmd<String> {
+    let Some(agent) = state.agent.get() else {
+        return Err("the assistant is not available".to_string());
+    };
+    ensure_agent(&app, &state, agent)?;
+    let settings = agent_settings_get(app.clone());
+    let key = agent::get_key(&settings.provider);
+    agent.set_permission(&settings.permission);
+    agent.configure(&settings, key)?;
+    agent.send_catalogue()?;
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let context = agent_tools::context_block(&state, &attachments);
+    agent.prompt(&request_id, &text, &context)?;
+    Ok(request_id)
+}
+
+/// The user's answer to a write that is waiting for approval.
+#[tauri::command]
+pub async fn agent_approve(state: S<'_>, call_id: String, approved: bool) -> Cmd<()> {
+    let Some(agent) = state.agent.get() else {
+        return Err("the assistant is not available".to_string());
+    };
+    agent.approve(&call_id, approved).await
+}
+
+/// Stops the turn in flight.
+#[tauri::command]
+pub fn agent_abort(state: S) -> Cmd<()> {
+    let Some(agent) = state.agent.get() else {
+        return Err("the assistant is not available".to_string());
+    };
+    agent.abort()
+}
+
+/// Interrupts the turn with a new instruction.
+#[tauri::command]
+pub fn agent_steer(state: S, text: String) -> Cmd<()> {
+    let Some(agent) = state.agent.get() else {
+        return Err("the assistant is not available".to_string());
+    };
+    agent.steer(&text)
+}
+
+/// Clears the conversation.
+#[tauri::command]
+pub fn agent_reset(state: S) -> Cmd<()> {
+    let Some(agent) = state.agent.get() else {
+        return Err("the assistant is not available".to_string());
+    };
+    agent.reset()
+}
+
+/// Starts the assistant if it is not already running.
+fn ensure_agent(app: &AppHandle, state: &AppState, agent: &Arc<agent::AgentSidecar>) -> Result<(), String> {
+    if agent.status().state == "online" {
+        return Ok(());
+    }
+    let script = agent::script_path().ok_or(
+        "the assistant's program is missing. Build it with `pnpm --filter analyzer-agent build`.".to_string(),
+    )?;
+    agent.start(&script, &agent::node_path())?;
+    agent_events::emit_status(serde_json::to_value(agent.status()).unwrap_or_default());
+    let _ = (app, state);
+    Ok(())
 }

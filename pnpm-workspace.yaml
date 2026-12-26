@@ -1,5 +1,17 @@
+packages:
+  - agent
+
+allowBuilds:
+  # The Google and protobuf install scripts are not needed: only the Anthropic
+  # provider is wired up, and esbuild needs its own to fetch its binary.
+  '@google/genai': false
+  esbuild: true
+  protobufjs: false
+
 minimumReleaseAgeExclude:
   - '@vitejs/plugin-react@6.4.0'
   - lucide-react@1.96.0
   - react-resizable-panels@4.28.0
   - plotly.js-dist-min@4.4.0
+  - '@anthropic-ai/sdk@0.91.1'
+  - typebox@1.1.38

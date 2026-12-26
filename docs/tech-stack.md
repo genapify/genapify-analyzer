@@ -27,10 +27,10 @@ Decided on 2026-12-23. The requirements live in `docs/prompts.md`.
 | Python | Sidecar process: relocatable CPython, uv-managed environment, embedded IPython `InteractiveShell` | |
 | Data transport | Arrow IPC, not JSON | Keeps large tables fast. |
 | Storage | Custom JSON notebook file; SQLite for app state; OS keychain for secrets | |
-| Agents | Chat UI only in v1 | See below. |
+| Agents | pi's agent loop, in a Node sidecar | The loop is pi's; the tools are the backend's. |
 | Execution | Reactive graph (marimo-style), run on demand | See below. |
 
-Repository layout: `src-tauri/` (Rust backend), `src/` (React frontend), `sidecar/` (Python kernel).
+Repository layout: `src-tauri/` (Rust backend), `src/` (React frontend), `sidecar/` (Python kernel), `agent/` (the pi sidecar).
 
 ## Architecture
 

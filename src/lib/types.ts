@@ -212,3 +212,61 @@ export const emptyChart = (source = ''): ChartSpec => ({
   horizontal: false,
   stacked: true,
 });
+
+// ---- The assistant ----
+
+/** A model the assistant can be pointed at. */
+export interface AgentModel {
+  id: string;
+  name: string;
+  context_window: number;
+  max_tokens: number;
+}
+
+/** What the pane needs to know about the assistant. */
+export interface AgentStatus {
+  state: string;
+  error: string | null;
+  node: string | null;
+  models: AgentModel[];
+  busy: boolean;
+}
+
+/** How the assistant is set up. */
+export interface AgentSettings {
+  provider: string;
+  model: string;
+  thinking_level: string;
+  /** "ask-all", "ask-writes" or "allow". */
+  permission: string;
+}
+
+/** An operation that is waiting for the user to allow it. */
+export interface AgentApproval {
+  callId: string;
+  name: string;
+  arguments: Record<string, unknown>;
+  /** What the assistant is about to do, in words. */
+  preview: string;
+}
+
+/** A tool the assistant is running. */
+export interface AgentToolCall {
+  callId: string;
+  name: string;
+  status: string;
+}
+
+/** A message in the conversation. */
+export interface AgentMessage {
+  id: string;
+  role: 'user' | 'assistant' | 'error';
+  text: string;
+}
+
+/** Something the user pointed at, so the assistant knows what they mean. */
+export interface AgentAttachment {
+  id: string;
+  label: string;
+  kind: 'cell' | 'cells' | 'table' | 'notebook';
+}

@@ -4,6 +4,7 @@ import { Copy, ListFilter, X } from 'lucide-react';
 import * as actions from '../lib/actions';
 import { queryToSql } from '../lib/export';
 import { formatInt } from '../lib/format';
+import { ask, tableAttachment } from '../lib/ask';
 import { api } from '../lib/ipc';
 import type { Filter, FilterOp, TableInfo } from '../lib/types';
 import { useApp, type TableState } from '../store/app';
@@ -255,6 +256,10 @@ export function TableView({ name }: { name: string }) {
             , sorted by {sort.column} {sort.desc ? '↓' : '↑'}
           </span>
         )}
+        <span className="sp" />
+        <button className="link" type="button" onClick={() => ask(tableAttachment(name), 'What is in this table?')}>
+          Ask about this table
+        </button>
       </div>
 
       <ContextMenu at={menu} items={!menu ? [] : menu.row === undefined ? columnItems(menu.column) : cellItems(menu.column, menu.row, menu.text ?? null)} onClose={() => setMenu(null)} />

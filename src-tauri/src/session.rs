@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::engine::Engine;
@@ -106,7 +106,14 @@ impl Workspace {
 pub struct AppState {
     pub engine: Arc<Engine>,
     pub ws: Mutex<Workspace>,
+    /// Counts the runs that have finished, so that a waiter can tell whether
+    /// the run it asked for is the one that just ended.
+    pub run_seq: AtomicU64,
+    /// Woken when a run finishes.
+    pub run_done: Arc<tokio::sync::Notify>,
     pub sidecar: OnceLock<Arc<Sidecar>>,
+    /// The assistant, which runs in its own process.
+    pub agent: OnceLock<Arc<crate::agent::AgentSidecar>>,
     pub python: Mutex<PythonInfo>,
     /// Sends a snapshot to the frontend.
     pub notify: Box<dyn Fn(NotebookView) + Send + Sync>,
@@ -179,6 +186,9 @@ mod tests {
             engine: Arc::new(Engine::new().unwrap()),
             ws: Mutex::new(Workspace::default()),
             sidecar: OnceLock::new(),
+            agent: OnceLock::new(),
+            run_seq: AtomicU64::new(0),
+            run_done: Arc::new(tokio::sync::Notify::new()),
             python: Mutex::new(PythonInfo::default()),
             notify: Box::new(|_| {}),
             data_addr: String::new(),

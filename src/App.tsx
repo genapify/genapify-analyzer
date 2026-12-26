@@ -16,6 +16,7 @@ import { quit } from './lib/actions';
 import { whenPresent } from './lib/cells';
 import { useHotkeys } from './lib/hotkeys';
 import { api } from './lib/ipc';
+import { useAgent } from './store/agent';
 import { useApp, type PaneId } from './store/app';
 
 const RAIL = 36;
@@ -80,6 +81,27 @@ export default function App() {
   useEffect(() => {
     void init();
   }, [init]);
+
+  // The assistant listens for its own events, and knows what it can talk to.
+  useEffect(() => {
+    // StrictMode runs this twice, so the listeners that arrive after the effect
+    // was cancelled have to be stopped, not left behind.
+    let cancelled = false;
+    let off: (() => void) | undefined;
+    void useAgent
+      .getState()
+      .init()
+      .then(() => useAgent.getState().listen())
+      .then((stop) => {
+        if (cancelled) stop();
+        else off = stop;
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      off?.();
+    };
+  }, []);
 
   // Put back the column widths from the last session.
   useEffect(() => {

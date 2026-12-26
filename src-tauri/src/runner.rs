@@ -155,8 +155,28 @@ pub fn start(state: Arc<AppState>, targets: Vec<String>) -> Result<(), String> {
             ws.running = false;
         }
         state.emit();
+        // Tell anyone waiting for this run to finish.
+        state.run_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        state.run_done.notify_waiters();
     });
     Ok(())
+}
+
+/// Runs cells and waits for the run to finish.
+pub async fn run_and_wait(state: Arc<AppState>, targets: Vec<String>) -> Result<(), String> {
+    let before = state.run_seq.load(std::sync::atomic::Ordering::SeqCst);
+    start(state.clone(), targets)?;
+    loop {
+        // The waiter registers before it checks, so a run that finishes in
+        // between is not missed.
+        let notified = state.run_done.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if state.run_seq.load(std::sync::atomic::Ordering::SeqCst) != before {
+            return Ok(());
+        }
+        notified.await;
+    }
 }
 
 fn error_text(output: &Output) -> Option<String> {

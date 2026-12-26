@@ -4,5 +4,7 @@ src-tauri/target/
 src-tauri/gen/
 sidecar/.venv/
 sidecar/**/__pycache__/
+# Written by agent/scripts/paths.mjs from PI_REPO, so it is not the same on every machine.
+agent/tsconfig.paths.json
 *.pyc
 .DS_Store

@@ -35,6 +35,7 @@ pnpm typecheck                                            # frontend types
 cd src-tauri && cargo test                                # engine, SQL analysis, graph
 PYTHONPATH=sidecar sidecar/.venv/bin/python -m unittest discover -s sidecar/tests
 cd src-tauri && cargo test --test smoke                   # engine + kernel + scheduler end to end
+pnpm --filter analyzer-agent test                         # the assistant's protocol
 ```
 
 The smoke test needs the Python environment and skips itself without one.
@@ -44,9 +45,30 @@ The smoke test needs the Python environment and skips itself without one.
 | Path | What it holds |
 |---|---|
 | `src/` | React frontend: four resizable columns, cells, Explorer, chart builder |
-| `src-tauri/src/` | Rust backend: DuckDB engine, reactive graph and scheduler, kernel supervisor |
+| `src-tauri/src/` | Rust backend: DuckDB engine, reactive graph and scheduler, kernel supervisor, the assistant |
 | `sidecar/` | Python kernel: embedded IPython shell, name analysis, bridge to the engine |
-| `docs/` | Tech stack, design decisions, wireframes |
+| `agent/` | The assistant: pi's agent loop in a Node process, driven by the backend |
+| `docs/` | Tech stack, design decisions, wireframes, the agent plan |
+
+## The assistant
+
+The Assistant panel talks to [pi](https://github.com/earendil-works/pi), which
+runs in its own Node process beside the app. The plan is in
+`docs/agent-plan.md`.
+
+pi is used as source from a local checkout, so the build needs its path:
+
+```sh
+PI_REPO=/path/to/pi pnpm --filter analyzer-agent build
+```
+
+`PI_REPO` defaults to `~/Desktop/dev/github-repos/pi`. The build produces
+`agent/dist/agent.js`, which the app starts on the first message. Set
+`ANALYZER_NODE` to choose the Node binary; the app looks for one of Node 22.19
+or newer, and the Assistant panel says so if it cannot find one.
+
+The model and its key are set in the Assistant panel's settings. The key is
+kept in the operating system's keychain and never reaches the renderer.
 
 ## Dev probe
 
@@ -61,7 +83,9 @@ those.
 
 ## Not done yet
 
-- Content Security Policy is off. Turn it on before shipping.
+- The assistant can read the notebook and the data, and it can add cells, change
+  them, run them and build charts. Every operation it wants to do is shown to
+  you first, and nothing happens until you say yes.
 - Connections: SQLite and DuckDB files are attached from Sources and remembered
   with the project; PostgreSQL is attached for the session. Other databases
   (MySQL, for one) are still attached from a SQL cell with `ATTACH`.

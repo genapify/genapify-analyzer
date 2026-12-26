@@ -11,7 +11,7 @@ Four columns, all resizable. The outer two collapse to an icon rail.
 | 1 | Sources (collapsible) | Project notebooks, data files, database connections, the catalog of tables and views, and a cell outline. |
 | 2 | Notebook | SQL, Python and Markdown cells with inline output previews. Open notebooks appear as tabs at the top. |
 | 3 | Explorer | One pinned result at a time: full table, chart builder, column profile. Several pinned results stay open as tabs. |
-| 4 | Assistant (collapsible) | Chat shell. Mock only in v1; agents come later. |
+| 4 | Assistant (collapsible) | The conversation, the tools it is running, the writes waiting for approval, and its settings. |
 
 The app is project-based: you open a folder, and its notebooks, files and connections appear in Sources.
 
@@ -72,7 +72,15 @@ Reactive, in the style of marimo, triggered on demand.
 
 ## Assistant
 
-A chat shell with a mock in v1. The user's message appears, and the reply says agents aren't connected yet. Context chips show what an agent would see: the notebook and the pinned result.
+The conversation, in the fourth column. It answers in prose, rendered as markdown, and it streams.
+
+- **Context chips.** Above the composer, the things the user pointed at: a cell, a group of cells, a table, the notebook. A chip points at something; the assistant fetches it from the backend when it wants it, so nothing is copied into the conversation.
+- **Help buttons.** The notebook offers a way to ask about the thing under the pointer: a button in the cell header, a link under an error, a button in the selection bar, and a link under a table. Each attaches a chip, opens the composer and starts the question off.
+- **Tools.** A card appears while the assistant reads something.
+- **Approval.** Every operation the assistant wants to do is shown before it happens, with what it is about to do. The user allows it or does not. The setting offers three modes: ask for every operation, ask only before changes, or allow everything.
+- **Settings.** The model, and the key, which lives in the operating system's keychain.
+
+The assistant runs in its own process. If it stops, the pane says so and the notebook carries on.
 
 ## Visual design
 

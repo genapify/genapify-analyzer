@@ -5,6 +5,11 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { tableFromIPC, type Table } from 'apache-arrow';
 
 import type {
+  AgentApproval,
+  AgentAttachment,
+  AgentSettings,
+  AgentStatus,
+  AgentToolCall,
   AppInfo,
   Catalog,
   CellKind,
@@ -76,10 +81,41 @@ export const api = {
   /** Dev only: prints a line in the app's terminal. */
   report: (message: string) => call<void>('dev_report', { message }),
 
+  // The assistant.
+  agentStatus: () => call<AgentStatus>('agent_status'),
+  agentSettings: () => call<AgentSettings>('agent_settings_get'),
+  setAgentSettings: (settings: AgentSettings) => call<AgentSettings>('agent_settings_set', { settings }),
+  setAgentKey: (provider: string, key: string) => call<void>('agent_key_set', { provider, key }),
+  deleteAgentKey: (provider: string) => call<void>('agent_key_delete', { provider }),
+  agentKeyHas: (provider: string) => call<boolean>('agent_key_has', { provider }),
+  agentPrompt: (text: string, attachments: AgentAttachment[]) => call<string>('agent_prompt', { text, attachments }),
+  agentApprove: (callId: string, approved: boolean) => call<void>('agent_approve', { callId, approved }),
+  agentAbort: () => call<void>('agent_abort'),
+  agentSteer: (text: string) => call<void>('agent_steer', { text }),
+  agentReset: () => call<void>('agent_reset'),
+
   onNotebook: (cb: (view: NotebookView) => void): Promise<UnlistenFn> =>
     listen<NotebookView>('notebook://updated', (event) => cb(event.payload)),
   /** A line of output from the tools that set Python up. */
   onPythonSetup: (cb: (line: string) => void): Promise<UnlistenFn> => listen<string>('python://setup', (event) => cb(event.payload)),
   /** The window was asked to close while notebooks have unsaved changes. */
   onQuit: (cb: () => void): Promise<UnlistenFn> => listen('app://quit-requested', () => cb()),
+  /** The assistant's answer, a piece at a time. */
+  onAgentDelta: (cb: (payload: { requestId: string; text: string }) => void): Promise<UnlistenFn> =>
+    listen<{ requestId: string; text: string }>('agent://delta', (event) => cb(event.payload)),
+  /** The turn is over. */
+  onAgentDone: (cb: (payload: { requestId: string }) => void): Promise<UnlistenFn> =>
+    listen<{ requestId: string }>('agent://done', (event) => cb(event.payload)),
+  /** Something went wrong. */
+  onAgentError: (cb: (payload: { requestId: string; message: string }) => void): Promise<UnlistenFn> =>
+    listen<{ requestId: string; message: string }>('agent://error', (event) => cb(event.payload)),
+  /** A write is waiting for the user. */
+  onAgentApproval: (cb: (payload: AgentApproval) => void): Promise<UnlistenFn> =>
+    listen<AgentApproval>('agent://approval', (event) => cb(event.payload)),
+  /** A tool started, finished or failed. */
+  onAgentTool: (cb: (payload: AgentToolCall & { requestId: string }) => void): Promise<UnlistenFn> =>
+    listen<AgentToolCall & { requestId: string }>('agent://tool', (event) => cb(event.payload)),
+  /** The assistant's health changed. */
+  onAgentStatus: (cb: (payload: AgentStatus) => void): Promise<UnlistenFn> =>
+    listen<AgentStatus>('agent://status', (event) => cb(event.payload)),
 };

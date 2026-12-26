@@ -1,5 +1,8 @@
 //! Analyzer: a notebook app for data analysis.
 
+pub mod agent;
+pub mod agent_events;
+pub mod agent_tools;
 pub mod commands;
 pub mod data;
 pub mod engine;
@@ -32,10 +35,14 @@ pub fn run() {
             tauri::async_runtime::spawn(data::serve(engine.clone(), listener));
 
             let handle = app.handle().clone();
+            agent_events::set_handle(handle.clone());
             let state = Arc::new(AppState {
                 engine: engine.clone(),
                 ws: Mutex::new(Workspace::default()),
                 sidecar: OnceLock::new(),
+                agent: OnceLock::new(),
+                run_seq: std::sync::atomic::AtomicU64::new(0),
+                run_done: std::sync::Arc::new(tokio::sync::Notify::new()),
                 python: Mutex::new(PythonInfo::default()),
                 notify: Box::new(move |view| {
                     let _ = handle.emit("notebook://updated", view);
@@ -43,6 +50,8 @@ pub fn run() {
                 data_addr: data_addr.clone(),
                 setting_up: AtomicBool::new(false),
             });
+            let agent = agent::AgentSidecar::new(state.clone());
+            let _ = state.agent.set(agent);
             let sidecar = sidecar::Sidecar::new({
                 let state = state.clone();
                 move || state.emit()
@@ -116,6 +125,17 @@ pub fn run() {
             commands::connection_remove,
             commands::write_text_file,
             commands::dev_report,
+            commands::agent_status,
+            commands::agent_settings_get,
+            commands::agent_settings_set,
+            commands::agent_key_set,
+            commands::agent_key_delete,
+            commands::agent_key_has,
+            commands::agent_prompt,
+            commands::agent_approve,
+            commands::agent_abort,
+            commands::agent_steer,
+            commands::agent_reset,
         ])
         .on_window_event(|window, event| {
             // Unsaved work stops the window from closing; the frontend asks what to do with it.
