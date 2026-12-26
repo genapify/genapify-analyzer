@@ -36,6 +36,7 @@ cd src-tauri && cargo test                                # engine, SQL analysis
 PYTHONPATH=sidecar sidecar/.venv/bin/python -m unittest discover -s sidecar/tests
 cd src-tauri && cargo test --test smoke                   # engine + kernel + scheduler end to end
 pnpm --filter analyzer-agent test                         # the assistant's protocol
+pnpm test                                                 # the frontend's stores and the assistant pane
 ```
 
 The smoke test needs the Python environment and skips itself without one.
