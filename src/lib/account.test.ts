@@ -96,7 +96,10 @@ describe('a date', () => {
   });
 
   it('is the time of day for today, and the date as well for any other day', () => {
-    expect(formatMoment(seconds)).toBe('20:31');
+    // Today's own clock time, so that the test says the same thing on any day.
+    const today = new Date();
+    today.setHours(20, 31, 0, 0);
+    expect(formatMoment(today.getTime() / 1000)).toBe('20:31');
     expect(formatMoment(Date.now() / 1000)).toMatch(/^\d{2}:\d{2}$/);
     expect(formatMoment(Date.now() / 1000 - 3 * 86400)).toMatch(/^\d{1,2} [A-Z][a-z]+ \d{4}, \d{2}:\d{2}$/);
   });
