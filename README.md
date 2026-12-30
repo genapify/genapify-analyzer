@@ -28,6 +28,27 @@ bar says that Python is not available. Its menu there offers to create the
 environment and install the packages. To use another interpreter, set
 `ANALYZER_PYTHON`.
 
+## The Mac app
+
+```sh
+pnpm app:build
+```
+
+This builds `src-tauri/target/release/bundle/macos/Genapify Analyzer.app`, which carries
+everything it needs: the frontend, the Python runtime with the kernel's packages, the
+assistant's program and a Node to run it on. Move it to `/Applications` and open it like
+any other app. It is not signed with a developer ID or notarized, so another Mac blocks
+it until it is allowed in System Settings → Privacy & Security.
+
+Before bundling, `scripts/bundle-resources.mjs` stages those pieces in `sidecar/.bundle`,
+which is ignored by git and about 740 MB. It redoes the work only when the kernel, its
+requirements, the assistant's build or the Node in use change; `pnpm bundle:resources`
+runs it on its own.
+
+`src-tauri/tauri.conf.json` lists the pieces under `bundle.macOS.files`, where the key is
+where a piece goes inside the app's `Contents` and the value is the file or folder to take.
+A folder's contents are copied into its destination.
+
 ## Tests
 
 ```sh
@@ -92,5 +113,6 @@ those.
 - Connections: SQLite and DuckDB files are attached from Sources and remembered
   with the project; PostgreSQL is attached for the session. Other databases
   (MySQL, for one) are still attached from a SQL cell with `ATTACH`.
-- The Python runtime is found in `sidecar/.venv`; it is not bundled or downloaded yet.
+- Outside the Mac app, the Python runtime is found in `sidecar/.venv`; it is not bundled
+  or downloaded.
 - Large Python frames are copied into the engine when they become SQL-visible.

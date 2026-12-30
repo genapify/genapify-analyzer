@@ -227,9 +227,16 @@ textarea {
   overflow: hidden;
 }
 #panel-sources,
-#panel-explorer,
-#panel-assistant {
+#panel-explorer {
   background: var(--panel);
+}
+/* The assistant has a surface of its own, and a firmer line before it, so that the chat
+   never reads as part of the Explorer beside it. */
+#panel-assistant {
+  background: var(--chrome);
+}
+#panel-explorer + .sep {
+  background: var(--line-2);
 }
 #panel-notebook {
   background: var(--page);
@@ -1876,7 +1883,7 @@ button.chip:hover {
   padding: 5px 10px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: var(--chrome);
+  background: var(--panel);
   font-size: var(--fs-xs);
   color: var(--ink-3);
 }
@@ -1890,7 +1897,7 @@ button.chip:hover {
   padding: 10px;
   border: 1px solid var(--line-2);
   border-radius: 8px;
-  background: var(--chrome);
+  background: var(--panel);
 }
 .approval-head {
   margin-bottom: 6px;
@@ -1899,7 +1906,7 @@ button.chip:hover {
   margin: 0 0 8px;
   padding: 6px 8px;
   border-radius: 6px;
-  background: var(--panel);
+  background: var(--chrome);
   font-family: var(--mono);
   font-size: var(--fs-xs);
   color: var(--ink-2);

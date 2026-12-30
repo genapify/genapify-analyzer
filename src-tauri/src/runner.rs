@@ -9,9 +9,10 @@ use crate::engine::{is_identifier, quote_ident};
 use crate::notebook::{cell_number, stale_defs, Cell, CellKind, CellState, Output};
 use crate::session::AppState;
 
-/// Queues a run of `targets` and everything that depends on them.
+/// Queues a run of `targets` and everything that depends on them, and says whether
+/// there was anything to run.
 /// Says so when another run is in progress, rather than dropping the request.
-pub fn start(state: Arc<AppState>, targets: Vec<String>) -> Result<(), String> {
+pub fn start(state: Arc<AppState>, targets: Vec<String>) -> Result<bool, String> {
     let (order, edges) = {
         let ws = state.ws.lock().unwrap();
         if ws.running {
@@ -27,7 +28,7 @@ pub fn start(state: Arc<AppState>, targets: Vec<String>) -> Result<(), String> {
         (order, edges)
     };
     if order.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     {
         let mut ws = state.ws.lock().unwrap();
@@ -159,13 +160,17 @@ pub fn start(state: Arc<AppState>, targets: Vec<String>) -> Result<(), String> {
         state.run_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         state.run_done.notify_waiters();
     });
-    Ok(())
+    Ok(true)
 }
 
 /// Runs cells and waits for the run to finish.
 pub async fn run_and_wait(state: Arc<AppState>, targets: Vec<String>) -> Result<(), String> {
     let before = state.run_seq.load(std::sync::atomic::Ordering::SeqCst);
-    start(state.clone(), targets)?;
+    // Nothing to run is not a run. The sequence number only moves when cells have run,
+    // so waiting for it after this would be waiting for ever.
+    if !start(state.clone(), targets)? {
+        return Ok(());
+    }
     loop {
         // The waiter registers before it checks, so a run that finishes in
         // between is not missed.

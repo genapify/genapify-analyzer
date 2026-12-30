@@ -59,9 +59,9 @@ class Sidecar {
     this.child.stdin.write(`${JSON.stringify(message)}\n`);
   }
 
-  /** Waits for the next message of a kind. */
+  /** Waits for the next message of a kind, or for the next one that matches. */
   next(type, timeoutMs = 5000) {
-    const matches = (message) => message.type === type;
+    const matches = typeof type === "function" ? type : (message) => message.type === type;
     const seen = this.messages.findIndex(matches);
     if (seen >= 0) return Promise.resolve(this.messages.splice(seen, 1)[0]);
     return new Promise((resolve, reject) => {
@@ -351,4 +351,93 @@ test("a message that is not JSON does not stop the sidecar", async (t) => {
   });
   const done = await sidecar.next("done");
   assert.equal(done.requestId, "r3");
+});
+
+test("a turn that is stopped while a tool is waiting ends, and the next one starts", async (t) => {
+  const sidecar = new Sidecar([
+    { tool: { name: "describe_table", arguments: { name: "orders" } } },
+    { text: "first" },
+    { text: "second" },
+    { text: "third" },
+  ]);
+  t.after(() => sidecar.stop());
+  await sidecar.next("ready");
+
+  sidecar.send({ ...CONFIGURE, sessionsDir: null, cwd: null });
+  sidecar.send({ type: "catalogue", tools: TOOLS });
+  sidecar.send({ type: "prompt", requestId: "r1", text: "one", context: "" });
+  const call = await sidecar.next("tool_call");
+
+  // The backend never answers the tool: the user stopped the turn.
+  sidecar.send({ type: "abort" });
+  await sidecar.nextDone("r1");
+
+  // An answer that arrives late is for a call nobody is waiting on.
+  sidecar.send({ type: "tool_result", requestId: "r1", callId: call.callId, ok: true, content: "orders: 12,481 rows" });
+
+  // The assistant is not busy: the next messages are answered. (The turn that was
+  // stopped asks the scripted provider once more before it gives up, which uses up
+  // "first".)
+  sidecar.send({ type: "prompt", requestId: "r2", text: "two", context: "" });
+  assert.equal(await sidecar.answer("r2"), "second");
+  sidecar.send({ type: "prompt", requestId: "r3", text: "three", context: "" });
+  assert.equal(await sidecar.answer("r3"), "third");
+});
+
+test("a second message waits for the turn in flight to end", async (t) => {
+  const sidecar = new Sidecar([
+    { tool: { name: "describe_table", arguments: { name: "orders" } } },
+    { text: "the first turn is over" },
+    { tool: { name: "describe_table", arguments: { name: "customers" } } },
+    { text: "the second turn is over" },
+  ]);
+  t.after(() => sidecar.stop());
+  await sidecar.next("ready");
+
+  sidecar.send({ ...CONFIGURE, sessionsDir: null, cwd: null });
+  sidecar.send({ type: "catalogue", tools: TOOLS });
+  sidecar.send({ type: "prompt", requestId: "r1", text: "one", context: "" });
+  const first = await sidecar.next("tool_call");
+  assert.equal(first.requestId, "r1");
+
+  // The backend sends another message before the first turn has ended.
+  sidecar.send({ type: "prompt", requestId: "r2", text: "two", context: "" });
+  sidecar.send({ type: "tool_result", requestId: "r1", callId: first.callId, ok: true, content: "orders: 12,481 rows" });
+  assert.equal(await sidecar.answer("r1"), "the first turn is over");
+
+  // It runs after it, not beside it.
+  const second = await sidecar.next((message) => message.type === "tool_call" && message.requestId === "r2");
+  assert.equal(second.requestId, "r2");
+  assert.deepEqual(second.arguments, { name: "customers" });
+  sidecar.send({ type: "tool_result", requestId: "r2", callId: second.callId, ok: true, content: "customers: 310 rows" });
+  assert.equal(await sidecar.answer("r2"), "the second turn is over");
+});
+
+test("a message that was waiting when the assistant was stopped is not started", async (t) => {
+  const sidecar = new Sidecar([
+    { tool: { name: "describe_table", arguments: { name: "orders" } } },
+    { text: "first" },
+    { text: "second" },
+    { text: "third" },
+  ]);
+  t.after(() => sidecar.stop());
+  await sidecar.next("ready");
+
+  sidecar.send({ ...CONFIGURE, sessionsDir: null, cwd: null });
+  sidecar.send({ type: "catalogue", tools: TOOLS });
+  sidecar.send({ type: "prompt", requestId: "r1", text: "one", context: "" });
+  await sidecar.next("tool_call");
+  sidecar.send({ type: "prompt", requestId: "r2", text: "two", context: "" });
+
+  // The user stops the assistant while the second message is still waiting.
+  sidecar.send({ type: "abort" });
+  await sidecar.nextDone("r1");
+  await sidecar.nextDone("r2");
+  const said = sidecar.messages.filter((message) => message.requestId === "r2" && message.type !== "done");
+  assert.deepEqual(said, [], "the stopped message asked for nothing and said nothing");
+
+  // The one after it is answered. (The turn that was stopped asked the scripted provider
+  // once more before it gave up, which used up "first".)
+  sidecar.send({ type: "prompt", requestId: "r3", text: "three", context: "" });
+  assert.equal(await sidecar.answer("r3"), "second");
 });

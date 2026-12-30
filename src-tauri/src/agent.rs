@@ -19,7 +19,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
-use tokio::sync::Mutex as AsyncMutex;
 
 use crate::session::AppState;
 
@@ -129,6 +128,13 @@ struct Turn {
     calls: u32,
 }
 
+/// Something that is waiting for the user, by call id.
+struct Pending {
+    /// The turn it belongs to, so that an answer to a turn that has been stopped is refused.
+    request_id: String,
+    tx: oneshot::Sender<Reply>,
+}
+
 struct Inner {
     child: Child,
     stdin: ChildStdin,
@@ -140,7 +146,7 @@ pub struct AgentSidecar {
     data_dir: PathBuf,
     inner: Mutex<Option<Inner>>,
     /// Operations and questions waiting for the user, by call id.
-    pending: Arc<AsyncMutex<HashMap<String, oneshot::Sender<Reply>>>>,
+    pending: Arc<Mutex<HashMap<String, Pending>>>,
     status: Arc<Mutex<AgentStatus>>,
     /// How much the user has to be asked about before a tool runs.
     permission: Mutex<String>,
@@ -165,7 +171,7 @@ impl AgentSidecar {
             state,
             data_dir,
             inner: Mutex::new(None),
-            pending: Arc::new(AsyncMutex::new(HashMap::new())),
+            pending: Arc::new(Mutex::new(HashMap::new())),
             status: Arc::new(Mutex::new(AgentStatus { state: "stopped".to_string(), ..Default::default() })),
             permission: Mutex::new("ask-all".to_string()),
             disabled: Mutex::new(HashSet::new()),
@@ -220,6 +226,8 @@ impl AgentSidecar {
         let dir = self.project_dir(&project).to_string_lossy().to_string();
         let changed = self.project.lock().unwrap().as_deref() != Some(dir.as_str());
         if changed {
+            // Whatever the assistant was doing was for the project, or the account, that is gone.
+            self.abort();
             *self.project.lock().unwrap() = Some(dir);
             let policy = self.policy();
             *self.disabled.lock().unwrap() = policy.disabled.into_iter().collect();
@@ -273,6 +281,9 @@ impl AgentSidecar {
             let mut lines = text.lines();
             let Some(header) = lines.next().and_then(|line| serde_json::from_str::<Value>(line).ok()) else { continue };
             let id = header["id"].as_str().unwrap_or_default().to_string();
+            if !is_session_id(&id) {
+                continue;
+            }
             let mut title = String::new();
             let mut messages = 0;
             for line in lines {
@@ -312,12 +323,15 @@ impl AgentSidecar {
         if !self.sessions().iter().any(|session| session.id == id) {
             return Err("there is no such conversation".to_string());
         }
+        // A turn that is still running belongs to the conversation that is being left.
+        self.abort();
         *self.session.lock().unwrap() = Some(id.to_string());
         self.send(&json!({ "type": "session", "action": "open", "id": id }))
     }
 
     /// Starts a new conversation. Nothing is written until something is said.
     pub fn new_session(&self) -> Result<(), String> {
+        self.abort();
         *self.session.lock().unwrap() = None;
         // A sidecar that is not running has no conversation to drop.
         let _ = self.send(&json!({ "type": "session", "action": "new" }));
@@ -326,6 +340,11 @@ impl AgentSidecar {
 
     /// Forgets a conversation.
     pub fn delete_session(&self, id: &str) -> Result<(), String> {
+        // Only a conversation this project lists can be forgotten, so an id cannot name
+        // some other file the user can write to.
+        if !self.sessions().iter().any(|session| session.id == id) {
+            return Err("there is no such conversation".to_string());
+        }
         let Some(project) = self.open_project() else { return Err("no project is open".to_string()) };
         let path = self.project_dir(&project).join(format!("{id}.jsonl"));
         std::fs::remove_file(&path).map_err(|e| format!("cannot forget that conversation: {e}"))?;
@@ -446,7 +465,7 @@ impl AgentSidecar {
             crate::agent_events::emit_status(&status.lock().unwrap().clone());
             crate::agent_events::emit_error("", "The assistant stopped. The notebook is untouched; start it again when you want it.");
             // Release anything that was waiting on it.
-            if let Ok(mut waiting) = pending.try_lock() {
+            if let Ok(mut waiting) = pending.lock() {
                 waiting.clear();
             }
         });
@@ -511,14 +530,22 @@ impl AgentSidecar {
 
     /// Starts a turn.
     pub fn prompt(self: &Arc<Self>, request_id: &str, text: &str, context: &str) -> Result<(), String> {
-        self.set_status(|status| status.busy = true);
+        if self.turn.lock().unwrap().is_some() {
+            return Err("the assistant is still working on the previous message; wait for it to finish, or stop it".to_string());
+        }
         *self.turn.lock().unwrap() = Some(Turn { request_id: request_id.to_string(), calls: 0 });
-        self.send(&json!({
+        self.set_status(|status| status.busy = true);
+        if let Err(error) = self.send(&json!({
             "type": "prompt",
             "requestId": request_id,
             "text": text,
             "context": context,
-        }))?;
+        })) {
+            // Nothing was started, so nothing is in flight.
+            *self.turn.lock().unwrap() = None;
+            self.set_status(|status| status.busy = false);
+            return Err(error);
+        }
         // A turn that runs away is stopped, rather than left to run.
         let agent = self.clone();
         let id = request_id.to_string();
@@ -540,35 +567,51 @@ impl AgentSidecar {
     }
 
     async fn reply(&self, call_id: &str, reply: Reply) -> Result<(), String> {
-        let tx = self.pending.lock().await.remove(call_id);
-        match tx {
-            Some(tx) => {
-                let _ = tx.send(reply);
+        let waiting = self.pending.lock().unwrap().remove(call_id);
+        match waiting {
+            // A card that is still on screen after its turn was stopped must not run anything.
+            Some(waiting) if self.owns(&waiting.request_id) => {
+                let _ = waiting.tx.send(reply);
                 Ok(())
             }
-            None => Err("that request is no longer waiting for an answer".to_string()),
+            _ => Err("that request is no longer waiting for an answer".to_string()),
         }
     }
 
-    /// Stops the turn in flight.
-    pub fn abort(&self) -> Result<(), String> {
-        self.send(&json!({ "type": "abort" }))
+    /// Whether a request id is the turn in flight. What a turn that is over, or that was
+    /// stopped, says is not this turn's business.
+    fn owns(&self, request_id: &str) -> bool {
+        matches!(&*self.turn.lock().unwrap(), Some(turn) if turn.request_id == request_id)
+    }
+
+    /// Stops the turn in flight. Nothing that was waiting for the user is left waiting,
+    /// and nothing that arrives late for that turn is passed on.
+    pub fn abort(&self) {
+        let turn = self.turn.lock().unwrap().take();
+        self.set_status(|status| status.busy = false);
+        // Dropping what waits for the user answers it with nothing, so a card that is
+        // still on screen cannot run anything.
+        self.pending.lock().unwrap().clear();
+        let _ = self.send(&json!({ "type": "abort" }));
+        if let Some(turn) = turn {
+            crate::agent_events::emit_aborted(&turn.request_id);
+        }
     }
 
     /// Interrupts the turn with a new instruction.
     pub fn steer(&self, text: &str) -> Result<(), String> {
+        if self.turn.lock().unwrap().is_none() {
+            return Err("the assistant is not working on anything".to_string());
+        }
         self.send(&json!({ "type": "steer", "text": text }))
     }
 
     /// Ends the turn in flight, and says why.
     fn stop_turn(&self, request_id: &str, why: &str) {
-        let ours = matches!(&*self.turn.lock().unwrap(), Some(turn) if turn.request_id == request_id);
-        if !ours {
+        if !self.owns(request_id) {
             return;
         }
-        *self.turn.lock().unwrap() = None;
-        let _ = self.abort();
-        self.set_status(|status| status.busy = false);
+        self.abort();
         crate::agent_events::emit_error(request_id, why);
     }
 
@@ -604,14 +647,30 @@ impl AgentSidecar {
         self.set_status(|status| status.state = "stopped".to_string());
         let Some(mut inner) = self.inner.lock().unwrap().take() else { return };
         let _ = inner.send(&json!({ "type": "reset" }));
-        for _ in 0..20 {
-            match inner.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-                Err(_) => break,
+        // The process is waited for off the thread that asked, which may be the one
+        // drawing the window.
+        std::thread::spawn(move || {
+            for _ in 0..20 {
+                match inner.child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                    Err(_) => break,
+                }
             }
-        }
-        let _ = inner.child.kill();
+            let _ = inner.child.kill();
+        });
+    }
+
+    /// Stops the assistant for the account that is leaving: the turn in flight, the
+    /// sidecar that holds that account's conversation and key, and what is remembered
+    /// about its project.
+    pub fn sign_out(&self) {
+        self.abort();
+        self.shutdown();
+        *self.project.lock().unwrap() = None;
+        *self.session.lock().unwrap() = None;
+        *self.disabled.lock().unwrap() = HashSet::new();
+        crate::agent_events::emit_status(&self.status());
     }
 
     fn send(&self, msg: &Value) -> Result<(), String> {
@@ -662,17 +721,25 @@ fn handle(
     agent: &Arc<AgentSidecar>,
     msg: Value,
     app_state: &Arc<AppState>,
-    pending: &Arc<AsyncMutex<HashMap<String, oneshot::Sender<Reply>>>>,
+    pending: &Arc<Mutex<HashMap<String, Pending>>>,
 ) {
     let kind = msg.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
     match kind.as_str() {
         "delta" => {
             let request_id = msg.get("requestId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if !agent.owns(&request_id) {
+                return;
+            }
             let text = msg.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
             crate::agent_events::emit_delta(&request_id, &text);
         }
         "tool_call" => {
             let request_id = msg.get("requestId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            // A turn that was stopped is not run: its tools are not called, and nothing
+            // it asked for reaches the pane.
+            if !agent.owns(&request_id) {
+                return;
+            }
             let call_id = msg.get("callId").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let name = msg.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let arguments = msg.get("arguments").cloned().unwrap_or(json!({}));
@@ -683,12 +750,28 @@ fn handle(
             crate::agent_events::emit_tool(&request_id, &call_id, &name, "running");
             tauri::async_runtime::spawn(async move {
                 let reply = if within_budget {
-                    run_tool(&agent, &app_state, &name, &arguments, &pending).await
+                    // A tool that dies takes its task with it, and the sidecar would wait
+                    // for an answer that never came. This way it is answered with a failure.
+                    let work = {
+                        let (agent, app_state, request_id) = (agent.clone(), app_state.clone(), request_id.clone());
+                        let (name, arguments, pending) = (name.clone(), arguments.clone(), pending.clone());
+                        tauri::async_runtime::spawn(async move {
+                            run_tool(&agent, &app_state, &request_id, &name, &arguments, &pending).await
+                        })
+                    };
+                    match work.await {
+                        Ok(reply) => reply,
+                        Err(_) => ToolReply::failed("that operation failed unexpectedly, so it was stopped"),
+                    }
                 } else {
                     ToolReply::failed(format!(
                         "this turn has already taken {MAX_TOOL_CALLS} operations; stop and tell the user what you found"
                     ))
                 };
+                if !agent.owns(&request_id) {
+                    // The turn was stopped while the tool ran, and the sidecar already knows.
+                    return;
+                }
                 let status = if reply.ok { "done" } else { "failed" };
                 crate::agent_events::emit_tool(&request_id, &call_id, &name, status);
                 // The sidecar is waiting for this before it can go on.
@@ -710,6 +793,9 @@ fn handle(
         }
         "done" => {
             let request_id = msg.get("requestId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if !agent.owns(&request_id) {
+                return;
+            }
             agent.end_turn(&request_id);
             crate::agent_events::emit_done(&request_id);
         }
@@ -717,7 +803,14 @@ fn handle(
             let request_id = msg.get("requestId").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let message = msg.get("message").and_then(|v| v.as_str()).unwrap_or("the assistant failed").to_string();
             let error_kind = msg.get("kind").and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
-            agent.end_turn(&request_id);
+            // An error that belongs to no turn is the sidecar failing at something else,
+            // such as opening a conversation. It is still worth showing.
+            if !request_id.is_empty() {
+                if !agent.owns(&request_id) {
+                    return;
+                }
+                agent.end_turn(&request_id);
+            }
             crate::agent_events::emit_error_kind(&request_id, &message, &error_kind);
         }
         "session" => {
@@ -736,9 +829,10 @@ fn handle(
 async fn run_tool(
     agent: &Arc<AgentSidecar>,
     app_state: &Arc<AppState>,
+    request_id: &str,
     name: &str,
     arguments: &Value,
-    pending: &Arc<AsyncMutex<HashMap<String, oneshot::Sender<Reply>>>>,
+    pending: &Arc<Mutex<HashMap<String, Pending>>>,
 ) -> ToolReply {
     let started = Instant::now();
     let Some(spec) = crate::agent_tools::find(name) else {
@@ -746,6 +840,10 @@ async fn run_tool(
     };
     if agent.disabled().iter().any(|disabled| disabled == name) {
         return ToolReply::failed("that tool is turned off for this project");
+    }
+    // Nothing is asked of the user about something that cannot be done.
+    if let Err(problem) = crate::agent_tools::check(app_state, name, arguments) {
+        return ToolReply::failed(problem);
     }
 
     // A question is its own permission: it goes to the user and waits.
@@ -758,13 +856,13 @@ async fn run_tool(
             .unwrap_or_default();
         let call_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
-        pending.lock().await.insert(call_id.clone(), tx);
+        pending.lock().unwrap().insert(call_id.clone(), Pending { request_id: request_id.to_string(), tx });
         crate::agent_events::emit_question(&call_id, &question, &options);
         let answer = match tokio::time::timeout(ANSWER_TIMEOUT, rx).await {
             Ok(Ok(Reply::Answer(text))) if !text.trim().is_empty() => Some(text),
             _ => None,
         };
-        pending.lock().await.remove(&call_id);
+        pending.lock().unwrap().remove(&call_id);
         agent.log(json!({
             "tool": name,
             "question": question,
@@ -780,7 +878,7 @@ async fn run_tool(
     if crate::agent_tools::needs_approval(spec, &permission) {
         let call_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
-        pending.lock().await.insert(call_id.clone(), tx);
+        pending.lock().unwrap().insert(call_id.clone(), Pending { request_id: request_id.to_string(), tx });
         let preview = crate::agent_tools::preview(app_state, name, arguments);
         crate::agent_events::emit_approval(&call_id, name, arguments, &preview);
         let approved = match tokio::time::timeout(ANSWER_TIMEOUT, rx).await {
@@ -792,21 +890,27 @@ async fn run_tool(
                 decision = "refused";
                 false
             }
+            // The turn was stopped, or the sidecar is gone: nobody answered, so nothing is done.
             Ok(Err(_)) => {
                 decision = "no answer";
                 false
             }
             Err(_) => {
-                pending.lock().await.remove(&call_id);
+                pending.lock().unwrap().remove(&call_id);
                 agent.log(json!({ "tool": name, "arguments": arguments, "decision": "no answer", "ok": false }));
                 return ToolReply::failed("no answer came, so nothing was changed");
             }
         };
-        pending.lock().await.remove(&call_id);
+        pending.lock().unwrap().remove(&call_id);
         if !approved {
             agent.log(json!({ "tool": name, "arguments": arguments, "decision": decision, "ok": false }));
             return ToolReply::failed("the user did not allow that, so it was not done");
         }
+    }
+    // The user may have stopped the turn while the card was on screen.
+    if !agent.owns(request_id) {
+        agent.log(json!({ "tool": name, "arguments": arguments, "decision": decision, "ok": false, "error": "the turn was stopped" }));
+        return ToolReply::failed("the turn was stopped, so nothing was changed");
     }
 
     let reply = match crate::agent_tools::run(app_state, name, arguments).await {
@@ -875,16 +979,33 @@ pub fn script_path() -> Option<PathBuf> {
         return Some(PathBuf::from(path));
     }
     let exe = std::env::current_exe().ok()?;
-    exe.ancestors()
-        .skip(1)
-        .take(8)
-        .map(|dir| dir.join("agent").join("dist").join("agent.js"))
-        .find(|path| path.is_file())
+    let bundled = crate::sidecar::resources_dir().map(|dir| dir.join("agent").join("dist").join("agent.js"));
+    bundled.filter(|path| path.is_file()).or_else(|| {
+        exe.ancestors()
+            .skip(1)
+            .take(8)
+            .map(|dir| dir.join("agent").join("dist").join("agent.js"))
+            .find(|path| path.is_file())
+    })
 }
 
 /// The node the sidecar runs on.
 pub fn node_path() -> String {
-    std::env::var("ANALYZER_NODE").unwrap_or_else(|_| "node".to_string())
+    if let Ok(node) = std::env::var("ANALYZER_NODE") {
+        return node;
+    }
+    // The one that ships inside the app: an app opened from Finder does not see the shells'
+    // PATH, and so not a Node that was installed with a version manager.
+    if let Some(node) = crate::sidecar::resources_dir().map(|dir| dir.join("node")).filter(|path| path.is_file()) {
+        return node.to_string_lossy().into_owned();
+    }
+    "node".to_string()
+}
+
+/// Whether an id is one the sidecar would accept, and so could only name a file in the
+/// folder it was given.
+fn is_session_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 /// A folder name for a project path: readable, and different for every path.
@@ -1030,6 +1151,83 @@ mod tests {
         let left = agent.sessions();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].title, "the current one");
+    }
+
+    #[test]
+    fn nothing_but_a_conversation_can_be_forgotten() {
+        let (agent, project) = sidecar();
+        agent.use_project().unwrap();
+        std::fs::create_dir_all(agent.project_dir(&project.to_string_lossy())).unwrap();
+        // The log the assistant keeps beside the projects' folders.
+        let log = project.parent().unwrap().join("agent").join("log.jsonl");
+        std::fs::write(&log, "{}").unwrap();
+
+        for id in ["../log", "..", "/etc/hosts", "log", ""] {
+            assert!(agent.delete_session(id).is_err(), "{id} was accepted");
+        }
+        assert!(log.exists(), "the log is still there");
+    }
+
+    #[test]
+    fn a_turn_that_is_stopped_leaves_nothing_waiting_for_the_user() {
+        let (agent, _) = sidecar();
+        *agent.turn.lock().unwrap() = Some(Turn { request_id: "r1".to_string(), calls: 0 });
+        let (tx, mut rx) = oneshot::channel();
+        agent.pending.lock().unwrap().insert("k1".to_string(), Pending { request_id: "r1".to_string(), tx });
+
+        agent.abort();
+
+        assert!(agent.turn.lock().unwrap().is_none(), "the turn is over");
+        assert!(agent.pending.lock().unwrap().is_empty(), "nothing is waiting");
+        assert!(!agent.status().busy);
+        assert!(rx.try_recv().is_err(), "what was waiting was answered with nothing");
+        // The card may still be on screen; clicking it does nothing.
+        assert!(tauri::async_runtime::block_on(agent.approve("k1", true)).is_err());
+        // And the next message is not refused as a second one.
+        let error = agent.prompt("r2", "again", "").unwrap_err();
+        assert!(!error.contains("still working"), "{error}");
+    }
+
+    #[test]
+    fn a_second_message_is_refused_while_a_turn_is_in_flight() {
+        let (agent, _) = sidecar();
+        *agent.turn.lock().unwrap() = Some(Turn { request_id: "r1".to_string(), calls: 0 });
+        let error = agent.prompt("r2", "again", "").unwrap_err();
+        assert!(error.contains("still working"), "{error}");
+        assert!(agent.owns("r1"), "the turn in flight is left alone");
+        assert!(!agent.owns("r2"));
+    }
+
+    #[test]
+    fn starting_another_conversation_stops_the_turn_in_flight() {
+        let (agent, _) = sidecar();
+        *agent.turn.lock().unwrap() = Some(Turn { request_id: "r1".to_string(), calls: 0 });
+        agent.new_session().unwrap();
+        assert!(agent.turn.lock().unwrap().is_none());
+        assert!(!agent.owns("r1"), "what that turn says from now on is not heard");
+    }
+
+    #[test]
+    fn signing_out_leaves_nothing_of_the_account_behind() {
+        let (agent, _) = sidecar();
+        agent.use_project().unwrap();
+        *agent.session.lock().unwrap() = Some("s1".to_string());
+        *agent.disabled.lock().unwrap() = ["write_file".to_string()].into_iter().collect();
+
+        agent.sign_out();
+
+        assert!(agent.project.lock().unwrap().is_none());
+        assert!(agent.current_session().is_none());
+        assert!(agent.disabled().is_empty());
+        assert_eq!(agent.status().state, "stopped");
+    }
+
+    #[test]
+    fn only_the_ids_the_sidecar_would_accept_are_conversations() {
+        assert!(is_session_id("8f3c1a2b-0d4e-4f6a-9c1d-2e3f4a5b6c7d"));
+        for id in ["", "..", "../log", "a/b", "a.jsonl", "a b"] {
+            assert!(!is_session_id(id), "{id} was accepted");
+        }
     }
 
     #[test]

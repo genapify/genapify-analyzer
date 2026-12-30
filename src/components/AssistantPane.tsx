@@ -35,6 +35,15 @@ function mentionQuery(draft: string): { at: number; query: string } | null {
   return { at, query };
 }
 
+/**
+ * Whether a key press is the input method choosing a character rather than the user
+ * pressing a key. On WebKit the press that commits a candidate arrives as Enter with
+ * `isComposing` already false, so only the key code says what it was.
+ */
+function composing(e: KeyboardEvent): boolean {
+  return e.nativeEvent.isComposing || e.keyCode === 229;
+}
+
 /** How long ago, in a few words. */
 function when(seconds: number): string {
   const ago = Math.max(0, Math.floor(Date.now() / 1000) - seconds);
@@ -107,7 +116,7 @@ function QuestionCard({ question, onAnswer }: { question: AgentQuestion; onAnswe
           aria-label="Your answer"
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter') {
+            if (e.key === 'Enter' && !composing(e)) {
               e.preventDefault();
               onAnswer(text);
             }
@@ -252,6 +261,8 @@ export function AssistantPane({ onCollapse }: { onCollapse: () => void }) {
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    // Choosing a candidate is not sending the message, and not picking a mention.
+    if (composing(e)) return;
     if (mentionsOpen) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();

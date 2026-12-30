@@ -1,11 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Analyzer",
+  "productName": "Genapify Analyzer",
   "version": "0.1.0",
   "identifier": "com.genapify.analyzer",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "beforeBuildCommand": "pnpm build",
+    "beforeBundleCommand": "pnpm bundle:resources",
     "frontendDist": "../dist",
     "devUrl": "http://localhost:1420"
   },
@@ -13,7 +14,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Analyzer",
+        "title": "Genapify Analyzer",
         "width": 1440,
         "height": 900,
         "minWidth": 1100,
@@ -23,17 +24,26 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: asset: http://asset.localhost; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; frame-src 'none'",
+      "csp": "default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: asset: http://asset.localhost; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; frame-src 'none'",
       "devCsp": "default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: asset: http://asset.localhost; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost http://localhost:1420 ws://localhost:1420; object-src 'none'; base-uri 'self'; frame-src 'none'"
     }
   },
   "bundle": {
-    "active": false,
+    "active": true,
+    "targets": ["app"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "macOS": {
+      "files": {
+        "Resources/sidecar/analyzer_kernel": "../sidecar/.bundle/sidecar/analyzer_kernel",
+        "Resources/agent/dist/agent.js": "../sidecar/.bundle/agent/dist/agent.js",
+        "Resources/python": "../sidecar/.bundle/python",
+        "Resources/node": "../sidecar/.bundle/node"
+      }
+    }
   }
 }

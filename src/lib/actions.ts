@@ -3,6 +3,7 @@
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open, save as saveFile } from '@tauri-apps/plugin-dialog';
 
+import { useAgent } from '../store/agent';
 import { useApp } from '../store/app';
 import { useAuth } from '../store/auth';
 import { focusCell } from './cells';
@@ -103,6 +104,9 @@ export async function openProject(path: string): Promise<void> {
     const opened = await api.openProject(path);
     app().setProject(opened.project);
     app().setRecent(opened.recent);
+    // The conversations and the tool switches the assistant shows are the ones of the
+    // project that was open before.
+    await useAgent.getState().init().catch(() => undefined);
   } catch (err) {
     app().toast('error', errorText(err));
   }

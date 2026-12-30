@@ -187,6 +187,109 @@ describe('conversations', () => {
   });
 });
 
+describe('a conversation that has only just been created', () => {
+  it('keeps the message that is on its way', async () => {
+    await state().send('What is in the table?');
+    // The backend drops the conversation for the project, then the sidecar creates one.
+    emit('session', { id: '', messages: [] });
+    emit('session', { id: 's1', messages: [] });
+    expect(state().sessionId).toBe('s1');
+    expect(state().messages.map((m) => [m.role, m.text])).toEqual([['user', 'What is in the table?']]);
+  });
+
+  it('shows nothing when nothing was sent', () => {
+    emit('session', { id: '', messages: [] });
+    expect(state().messages).toEqual([]);
+  });
+
+  it('keeps the message when the conversation is opened again under it', async () => {
+    emit('session', {
+      id: 's1',
+      messages: [
+        { role: 'user', text: 'one' },
+        { role: 'assistant', text: 'first' },
+      ],
+    });
+    await state().send('two');
+    // The assistant was restarted: it says what the conversation holds, which is all but the message on its way.
+    emit('session', {
+      id: 's1',
+      messages: [
+        { role: 'user', text: 'one' },
+        { role: 'assistant', text: 'first' },
+      ],
+    });
+    expect(state().messages.map((m) => m.text)).toEqual(['one', 'first', 'two']);
+  });
+
+  it('shows another conversation for what it is', async () => {
+    await state().send('What is in the table?');
+    emit('session', { id: 's2', messages: [{ role: 'user', text: 'something else' }] });
+    expect(state().sessionId).toBe('s2');
+    expect(state().messages.map((m) => m.text)).toEqual(['something else']);
+  });
+});
+
+describe('a turn that is stopped', () => {
+  it('drops what it was waiting for', async () => {
+    await state().send('add a cell');
+    emit('approval', { callId: 'k1', name: 'add_cell', arguments: {}, preview: '' });
+    emit('question', { callId: 'q1', question: 'Which region?', options: [] });
+    emit('tool', { requestId: 'r1', callId: 'c', name: 'query', status: 'running' });
+    emit('delta', { requestId: 'r1', text: 'Looking' });
+
+    emit('aborted', { requestId: 'r1' });
+
+    expect(state().busy).toBe(false);
+    expect(state().approvals).toEqual([]);
+    expect(state().questions).toEqual([]);
+    expect(state().tools).toEqual([]);
+    expect(state().messages.at(-1)).toEqual(expect.objectContaining({ role: 'assistant', text: 'Looking', streaming: false }));
+    // The message the user sent is still there.
+    expect(state().messages[0].text).toBe('add a cell');
+  });
+
+  it('is stopped before another conversation is started', async () => {
+    await state().send('count the rows');
+    await state().newSession();
+    expect(agentApi.abort).toHaveBeenCalled();
+    expect(state().messages).toEqual([]);
+    expect(state().sessionId).toBeNull();
+
+    vi.mocked(agentApi.abort).mockClear();
+    await state().openSession('s1');
+    expect(agentApi.abort).toHaveBeenCalled();
+    expect(agentApi.openSession).toHaveBeenCalledWith('s1');
+  });
+});
+
+describe('another account, or another project', () => {
+  it('starts with nothing of the one before', async () => {
+    useAgent.setState({
+      messages: [{ id: 'm1', role: 'user', text: 'A asked this' }],
+      sessionId: 'a1',
+      draft: 'half typed',
+      attached: [{ id: 'c1', kind: 'cell', label: 'Cell 1' }],
+      policy: { disabled: ['write_file'] },
+      sessions: [{ id: 'a1', title: 'A', updated: 1, messages: 1 }],
+      approvals: [{ callId: 'k1', name: 'add_cell', arguments: {}, preview: '' }],
+    });
+    vi.mocked(agentApi.sessions).mockResolvedValueOnce([]);
+
+    await state().init();
+
+    expect(state().messages).toEqual([]);
+    expect(state().sessionId).toBeNull();
+    expect(state().draft).toBe('');
+    expect(state().attached).toEqual([]);
+    expect(state().sessions).toEqual([]);
+    expect(state().approvals).toEqual([]);
+    // The tool switches are the ones of the project that is open now, not the one before.
+    expect(state().policy).toEqual({ disabled: [] });
+    expect(agentApi.policy).toHaveBeenCalled();
+  });
+});
+
 describe('what the user pointed at', () => {
   it('is attached once, and comes off again', () => {
     const chip = { id: 'c1', kind: 'cell' as const, label: 'Cell 1' };

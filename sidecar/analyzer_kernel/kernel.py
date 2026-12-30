@@ -169,7 +169,18 @@ class Kernel:
                 break
             kind = msg.get("type")
             if kind == "analyze":
-                self.emit({"type": "analysis", "id": msg["id"], **analyze(msg["source"])})
+                try:
+                    self.emit({"type": "analysis", "id": msg["id"], **analyze(msg["source"])})
+                except Exception as exc:
+                    # Source that cannot be parsed at all still gets an answer, so the app is not left waiting for one.
+                    self.emit({
+                        "type": "analysis",
+                        "id": msg["id"],
+                        "defs": [],
+                        "uses": [],
+                        "sql": [],
+                        "errors": [f"{type(exc).__name__}: {exc}"],
+                    })
             elif kind == "execute":
                 # The cell runs beside the loop, so that a request to analyse a cell is
                 # answered while it runs. Only one cell runs at a time, though.
@@ -179,6 +190,7 @@ class Kernel:
                     except Exception:
                         pass
                 running = asyncio.create_task(self.execute(msg))
+                running.add_done_callback(self._cell_ended)
             elif kind == "shutdown":
                 break
 
@@ -197,11 +209,40 @@ class Kernel:
         self.requests.put(None)
 
     async def execute(self, msg: dict) -> None:
-        cell, source = msg["cell"], msg["source"]
+        """Runs one cell.
+
+        However the run fails, it ends with a status: the app waits for one for as long
+        as it takes, so a cell that reported nothing would leave the notebook running.
+        """
+        cell = msg["cell"]
         self.cell = cell
         self.emit({"type": "status", "cell": cell, "state": "running"})
+        try:
+            await self._run(cell, msg["source"])
+        except BaseException as exc:  # nothing below got to report it
+            self._report_error(cell, exc)
+            self.emit({"type": "status", "cell": cell, "state": "error"})
+        finally:
+            self.executing = False
+            self.cell = None
 
-        defs = [d["name"] for d in analyze(source)["defs"]]
+    def _cell_ended(self, task: asyncio.Task) -> None:
+        """Says so when a cell ended by raising, which nothing else would have seen."""
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            self.emit({"type": "log", "text": f"a cell ended unexpectedly: {''.join(traceback.format_exception(exc))}"})
+
+    async def _run(self, cell: str, source: str) -> None:
+        # Reading the source can fail before the cell runs at all: a NUL byte in it, or
+        # nesting too deep to parse.
+        try:
+            defs = [d["name"] for d in analyze(source)["defs"]]
+        except BaseException as exc:
+            self._report_error(cell, exc)
+            self.emit({"type": "status", "cell": cell, "state": "error"})
+            return
         # Names this cell used to define and no longer does leave the namespace.
         for name in set(self.cell_defs.get(cell, [])) - set(defs):
             self.shell.user_ns.pop(name, None)
@@ -263,7 +304,6 @@ class Kernel:
             except Exception as exc:
                 self.emit({"type": "log", "text": f"could not show the result as a table: {exc}"})
 
-        self.cell = None
         self.emit({"type": "status", "cell": cell, "state": "error" if failed else "done"})
 
     def _report_error(self, cell: str, exc: BaseException) -> None:

@@ -47,20 +47,11 @@ const piSource = {
   },
 };
 
-/** The sidecar runs in Node, so its own dependencies stay external. */
-const external = [
-  "node:*",
-  "@anthropic-ai/sdk",
-  "typebox",
-  "diff",
-  "ignore",
-  "yaml",
-  "partial-json",
-  "http-proxy-agent",
-  "https-proxy-agent",
-  "@smithy/node-http-handler",
-  "@opentelemetry/api",
-];
+/**
+ * Only Node's own modules stay external. Everything else goes into the file, so that it runs
+ * on its own inside the app, where there is no node_modules beside it.
+ */
+const external = ["node:*"];
 
 const options = {
   entryPoints: [resolve(here, "src/main.ts")],
@@ -73,6 +64,8 @@ const options = {
   logLevel: "info",
   // pi's relative imports carry explicit .ts extensions.
   resolveExtensions: [".ts", ".tsx", ".js", ".mjs", ".json"],
+  // pi's source is outside this project, so the packages it imports are looked up here.
+  nodePaths: [resolve(here, "node_modules")],
   plugins: [piSource],
   external,
   banner: {

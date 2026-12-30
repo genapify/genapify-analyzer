@@ -71,7 +71,11 @@ pub fn run() {
                     Err(err) => PythonInfo { path: Some(python.to_string_lossy().to_string()), error: Some(err), ..Default::default() },
                 },
                 None => PythonInfo {
-                    error: Some("Python runtime not found. Set ANALYZER_PYTHON, or create sidecar/.venv.".to_string()),
+                    error: Some(if sidecar::resources_dir().is_some() {
+                        "This copy of the app has no Python runtime. Install the app again.".to_string()
+                    } else {
+                        "Python runtime not found. Set ANALYZER_PYTHON, or create sidecar/.venv.".to_string()
+                    }),
                     ..Default::default()
                 },
             };

@@ -50,6 +50,7 @@ export function makeAgentApi() {
     deleteSession: vi.fn(async () => undefined),
     onDelta: on('delta'),
     onDone: on('done'),
+    onAborted: on('aborted'),
     onError: on('error'),
     onApproval: on('approval'),
     onQuestion: on('question'),

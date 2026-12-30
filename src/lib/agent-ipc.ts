@@ -48,6 +48,8 @@ export const agentApi = {
   onDelta: (cb: (payload: { requestId: string; text: string }) => void) => on('agent://delta', cb),
   /** The turn is over. */
   onDone: (cb: (payload: { requestId: string }) => void) => on('agent://done', cb),
+  /** The turn was stopped: what it was waiting for is dropped. */
+  onAborted: (cb: (payload: { requestId: string }) => void) => on('agent://aborted', cb),
   /** Something went wrong. */
   onError: (cb: (payload: { requestId: string; message: string; kind: string }) => void) => on('agent://error', cb),
   /** An operation is waiting for the user. */

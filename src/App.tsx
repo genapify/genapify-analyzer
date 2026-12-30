@@ -103,6 +103,8 @@ export default function App() {
   // The assistant listens for its own events, and knows what it can talk to.
   // Its conversations belong to the account, so it starts again when that changes.
   useEffect(() => {
+    // Nothing of one account's conversation is kept for the next, or for the sign-in screen.
+    useAgent.getState().reset();
     if (!accountId) return;
     // StrictMode runs this twice, so the listeners that arrive after the effect
     // was cancelled have to be stopped, not left behind.

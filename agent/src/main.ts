@@ -65,9 +65,19 @@ let sessionsDir: string | null = null;
 let cwd = process.cwd();
 let harness: AgentHarness | null = null;
 let activeRequestId: string | null = null;
+/**
+ * Counts the aborts. A prompt that was still waiting for the turn before it to end when
+ * the user stopped the assistant is not started afterwards.
+ */
+let aborts = 0;
+/**
+ * The messages that change what a turn runs on, one after the other, so that none of
+ * them lands while a turn is in flight.
+ */
+let queue: Promise<void> = Promise.resolve();
 
 /** Tool calls waiting for the backend's answer, by call id. */
-const waiting = new Map<string, (result: ToolResult) => void>();
+const waiting = new Map<string, { resolve: (result: ToolResult) => void; reject: (error: Error) => void }>();
 
 // ---------------------------------------------------------------------------
 // Tools
@@ -87,9 +97,12 @@ function buildTools(specs: ToolSpec[]): AgentHarnessTool<undefined>[] {
     parameters: Type.Unsafe(spec.parameters as never),
     // The notebook is changed one operation at a time, in the order asked for.
     executionMode: spec.writes ? ("sequential" as const) : undefined,
-    execute: async (toolCallId: string, params: unknown) => {
+    execute: async (toolCallId: string, params: unknown, signal?: AbortSignal) => {
       const requestId = activeRequestId ?? "";
-      const result = await callBackend({ type: "tool_call", requestId, callId: toolCallId, name: spec.name, arguments: (params ?? {}) as Record<string, unknown> });
+      const result = await callBackend(
+        { type: "tool_call", requestId, callId: toolCallId, name: spec.name, arguments: (params ?? {}) as Record<string, unknown> },
+        signal,
+      );
       if (!result.ok) {
         // pi turns a thrown error into a tool error the model can react to.
         throw new Error(result.error ?? "The tool failed.");
@@ -100,9 +113,23 @@ function buildTools(specs: ToolSpec[]): AgentHarnessTool<undefined>[] {
 }
 
 /** Sends a message to the backend and waits for the matching answer. */
-function callBackend(message: Extract<FromSidecar, { type: "tool_call" }>): Promise<ToolResult> {
-  return new Promise((resolve) => {
-    waiting.set(message.callId, resolve);
+function callBackend(message: Extract<FromSidecar, { type: "tool_call" }>, signal?: AbortSignal): Promise<ToolResult> {
+  return new Promise((resolve, reject) => {
+    // A turn that is stopped does not wait for the tools it asked for. Without this the
+    // loop could not finish, and the assistant would stay busy.
+    if (signal?.aborted) {
+      reject(new Error("The turn was stopped."));
+      return;
+    }
+    const call = { resolve, reject };
+    waiting.set(message.callId, call);
+    signal?.addEventListener(
+      "abort",
+      () => {
+        if (waiting.delete(message.callId)) call.reject(new Error("The turn was stopped."));
+      },
+      { once: true },
+    );
     send(message);
   });
 }
@@ -334,7 +361,7 @@ const nodeFs = {
 // Messages
 // ---------------------------------------------------------------------------
 
-async function handle(message: ToSidecar): Promise<void> {
+async function handle(message: ToSidecar, epoch = aborts): Promise<void> {
   switch (message.type) {
     case "configure": {
       // The key is read when the request goes out, so a new key changes nothing
@@ -372,6 +399,11 @@ async function handle(message: ToSidecar): Promise<void> {
       return;
     }
     case "prompt": {
+      if (epoch !== aborts) {
+        // The user stopped the assistant while this was waiting its turn.
+        send({ type: "done", requestId: message.requestId });
+        return;
+      }
       activeRequestId = message.requestId;
       const text = message.context
         ? `${message.text}\n\n<${CONTEXT_HEADER}>\n${message.context}\n</${CONTEXT_HEADER}>`
@@ -393,18 +425,30 @@ async function handle(message: ToSidecar): Promise<void> {
       return;
     }
     case "tool_result": {
-      const resolve = waiting.get(message.callId);
-      if (resolve) {
+      const call = waiting.get(message.callId);
+      if (call) {
         waiting.delete(message.callId);
-        resolve({ ok: message.ok, content: message.content, error: message.error, details: message.details });
+        call.resolve({ ok: message.ok, content: message.content, error: message.error, details: message.details });
       }
       return;
     }
     case "steer": {
-      await harness?.steer(message.text);
+      // The turn may have ended between the user's sending this and its arriving.
+      try {
+        await harness?.steer(message.text);
+      } catch (error) {
+        log(`steer was not delivered: ${String(error)}`);
+        send({
+          type: "error",
+          requestId: activeRequestId ?? "",
+          message: "The assistant had already finished, so that was not sent.",
+          kind: "unknown",
+        });
+      }
       return;
     }
     case "abort": {
+      aborts += 1;
       await harness?.abort();
       return;
     }
@@ -438,17 +482,29 @@ process.stdin.on("data", (chunk: string) => {
       log(`bad message: ${String(error)}`);
       continue;
     }
-    void handle(message).catch((error) => {
-      log(`message failed: ${error instanceof Error ? error.stack : String(error)}`);
-      send({
-        type: "error",
-        requestId: activeRequestId ?? "",
-        message: error instanceof Error ? error.message : String(error),
-        kind: "unknown",
-      });
-    });
+    // A tool result, a steer and an abort are for the turn that is running now, so they
+    // are handled at once. Everything else changes what the next turn runs on, and waits
+    // for the turn before it to end.
+    if (message.type === "tool_result" || message.type === "steer" || message.type === "abort") {
+      void handle(message).catch(report);
+    } else {
+      const epoch = aborts;
+      queue = queue.then(() => handle(message, epoch)).catch(report);
+    }
   }
 });
+
+/** What the backend is told when a message could not be handled. */
+function report(error: unknown): void {
+  log(`message failed: ${error instanceof Error ? error.stack : String(error)}`);
+  send({
+    type: "error",
+    // Not a turn's failure: the turn, if there was one, went on.
+    requestId: "",
+    message: error instanceof Error ? error.message : String(error),
+    kind: "unknown",
+  });
+}
 
 // The backend closes the pipe when it wants the sidecar gone. Node exits on
 // its own once nothing is left to wait for; calling process.exit here would

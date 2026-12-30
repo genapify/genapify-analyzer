@@ -165,16 +165,63 @@ fn a_question_is_asked_and_answered_and_a_conversation_is_kept() {
     assistant.shutdown();
 }
 
-/// The next event of a kind, as the pane would have heard it.
+/// The next event of a kind, as the pane would have heard it. Other assistants
+/// in other tests are saying things too, so whatever else arrives is passed over.
 fn wait_for_event(rx: &std::sync::mpsc::Receiver<(String, serde_json::Value)>, name: &str) -> serde_json::Value {
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
-        let (heard, payload) = rx.recv_timeout(Duration::from_millis(200)).expect("the assistant said something");
-        if heard == name {
-            return payload;
+        if let Ok((heard, payload)) = rx.recv_timeout(Duration::from_millis(200)) {
+            if heard == name {
+                return payload;
+            }
         }
     }
     panic!("timed out waiting for {name}");
+}
+
+/// Stop takes the cards away, and leaves the assistant ready for the next message.
+#[test]
+fn stopping_a_turn_drops_what_it_was_waiting_for() {
+    use std::sync::mpsc;
+
+    let dir = data_dir();
+    let (heard_tx, heard_rx) = mpsc::channel::<(String, serde_json::Value)>();
+    analyzer_lib::agent_events::listen(move |name, payload| {
+        let _ = heard_tx.send((name.to_string(), payload.clone()));
+    });
+    let state = state();
+    let Some(assistant) = assistant(
+        &state,
+        &dir,
+        r#"[{"tool":{"name":"add_cell","arguments":{"kind":"sql","source":"SELECT 1"}}},{"text":"first"},{"text":"second"}]"#,
+    ) else {
+        return;
+    };
+    assistant.configure(&settings("ask-all"), None).unwrap();
+    assistant.send_catalogue().unwrap();
+    assistant.prompt("r1", "add a cell", "").unwrap();
+
+    // The card is on screen, and nothing happens until the user answers.
+    let asked = wait_for_event(&heard_rx, "agent://approval");
+    let call_id = asked["callId"].as_str().unwrap().to_string();
+    assert_eq!(state.view().cells.len(), 0, "the cell was not added without permission");
+
+    // The user presses Stop.
+    assistant.abort();
+    let stopped = wait_for_event(&heard_rx, "agent://aborted");
+    assert_eq!(stopped["requestId"], "r1");
+    assert!(!assistant.status().busy);
+
+    // The card is still on screen, and clicking it does nothing.
+    assert!(tauri::async_runtime::block_on(assistant.approve(&call_id, true)).is_err());
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(state.view().cells.len(), 0, "the cell was not added after the turn was stopped");
+
+    // And the assistant is ready for the next message.
+    assistant.prompt("r2", "again", "").unwrap();
+    wait_for("the next turn to end", || !assistant.status().busy);
+    assert_eq!(state.view().cells.len(), 0);
+    assistant.shutdown();
 }
 
 #[test]

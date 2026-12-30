@@ -11,6 +11,7 @@
     "tauri": "tauri",
     "app": "tauri dev",
     "app:build": "tauri build",
+    "bundle:resources": "node scripts/bundle-resources.mjs",
     "test": "vitest run"
   },
   "dependencies": {

@@ -187,6 +187,11 @@ pub fn open_project(state: &AppState, dir: &Path) -> Cmd<Project> {
     project.connections = ws.connections.clone();
     ws.project = Some(project.clone());
     drop(ws);
+    // The assistant's conversation belongs to the project that was open, so a turn in
+    // flight is stopped and the conversation dropped as the project changes.
+    if let Some(agent) = state.agent.get() {
+        let _ = agent.use_project();
+    }
     state.emit();
     Ok(project)
 }
@@ -908,7 +913,7 @@ pub fn cells_run(state: S, ids: Vec<String>) -> Cmd<()> {
 
 /// Queues a run of `targets` and everything that depends on them.
 pub fn start_run(state: &Arc<AppState>, targets: Vec<String>) -> Cmd<()> {
-    runner::start(state.clone(), targets)
+    runner::start(state.clone(), targets).map(|_| ())
 }
 
 #[tauri::command]
@@ -1054,6 +1059,10 @@ pub fn remove_connection(state: &AppState, name: &str) -> Cmd<Project> {
 pub async fn python_setup(app: AppHandle, state: S<'_>) -> Cmd<()> {
     if state.python.lock().unwrap().available {
         return Ok(());
+    }
+    // A bundled app carries its runtime. Creating one would write inside the app itself.
+    if sidecar::resources_dir().is_some() {
+        return Err("This copy of the app has no Python runtime. Install the app again.".to_string());
     }
     if state.setting_up.swap(true, Ordering::SeqCst) {
         return Err("Python is already being set up".to_string());
@@ -1404,6 +1413,13 @@ fn start_session(app: &AppHandle, account: Account, remember: bool) -> Session {
 
 /// Ends the session, and forgets the account that was remembered.
 fn end_session(app: &AppHandle) {
+    // Nothing of the account that is leaving stays in the assistant: not its conversation,
+    // not its key, not a turn that is still running.
+    if let Some(state) = app.try_state::<Arc<AppState>>() {
+        if let Some(agent) = state.agent.get() {
+            agent.sign_out();
+        }
+    }
     accounts::sign_out();
     write_settings(app, serde_json::json!({ "session": null }));
 }
@@ -1555,13 +1571,20 @@ pub fn agent_policy_set(state: S, policy: agent::AgentPolicy) -> Cmd<agent::Agen
 
 /// Sends a message to the assistant and returns the id of the turn.
 #[tauri::command]
-pub fn agent_prompt(app: AppHandle, state: S, text: String, attachments: Vec<agent::AgentAttachment>) -> Cmd<String> {
-    let agent = assistant(&state)?;
-    prepare(&app, agent)?;
-    let request_id = uuid::Uuid::new_v4().to_string();
-    let context = agent_tools::context_block(&state, &attachments);
-    agent.prompt(&request_id, &text, &context)?;
-    Ok(request_id)
+pub async fn agent_prompt(app: AppHandle, state: S<'_>, text: String, attachments: Vec<agent::AgentAttachment>) -> Cmd<String> {
+    let agent = Arc::clone(assistant(&state)?);
+    let state = Arc::clone(state.inner());
+    // Starting the assistant and reading the state of the notebook can take seconds, so
+    // neither is done on the thread that draws the window.
+    tauri::async_runtime::spawn_blocking(move || {
+        prepare(&app, &agent)?;
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let context = agent_tools::context_block(&state, &attachments);
+        agent.prompt(&request_id, &text, &context)?;
+        Ok(request_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// The user's answer to an operation that is waiting for permission.
@@ -1579,7 +1602,8 @@ pub async fn agent_answer(state: S<'_>, call_id: String, text: String) -> Cmd<()
 /// Stops the turn in flight.
 #[tauri::command]
 pub fn agent_abort(state: S) -> Cmd<()> {
-    assistant(&state)?.abort()
+    assistant(&state)?.abort();
+    Ok(())
 }
 
 /// Interrupts the turn with a new instruction.
@@ -1596,10 +1620,16 @@ pub fn agent_sessions(state: S) -> Vec<agent::AgentSession> {
 
 /// Opens a conversation the assistant had before.
 #[tauri::command]
-pub fn agent_session_open(app: AppHandle, state: S, id: String) -> Cmd<()> {
-    let agent = assistant(&state)?;
-    prepare(&app, agent)?;
-    agent.open_session(&id)
+pub async fn agent_session_open(app: AppHandle, state: S<'_>, id: String) -> Cmd<()> {
+    let agent = Arc::clone(assistant(&state)?);
+    // Starting the assistant can take seconds, so it is not done on the thread that draws
+    // the window.
+    tauri::async_runtime::spawn_blocking(move || {
+        prepare(&app, &agent)?;
+        agent.open_session(&id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Starts a new conversation.

@@ -13,6 +13,8 @@
 //! moment for it and are stopped on their own if they run long, so the
 //! assistant can neither hold up the notebook nor be held up by it.
 
+use std::io::Read;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,7 +23,7 @@ use duckdb::arrow::record_batch::RecordBatch;
 use duckdb::arrow::util::display::{ArrayFormatter, FormatOptions};
 use duckdb::Connection;
 use serde_json::{json, Value};
-use sqlparser::ast::Statement;
+use sqlparser::ast::{Expr, ObjectName, Statement, TableFactor, Visit, Visitor};
 use sqlparser::dialect::DuckDbDialect;
 use sqlparser::parser::Parser;
 
@@ -100,7 +102,7 @@ const PREVIEW_TABLE: ToolSpec = ToolSpec {
 const QUERY: ToolSpec = ToolSpec {
     name: "query",
     label: "Run a query",
-    description: "Run one read-only SQL statement and get the rows back. Only SELECT and WITH are allowed, and the result is capped.",
+    description: "Run one read-only SQL statement and get the rows back. Only SELECT and WITH are allowed, the result is capped, and it may only read tables in the catalog: no function that reads a file or the network.",
     parameters: r#"{
         "type": "object",
         "properties": {
@@ -119,7 +121,7 @@ const READ_CELL: ToolSpec = ToolSpec {
     parameters: r#"{
         "type": "object",
         "properties": {
-            "id": { "type": "string", "description": "The cell's id." }
+            "id": { "type": "string", "description": "The cell's id, as the notebook context shows it." }
         },
         "required": ["id"]
     }"#,
@@ -185,7 +187,7 @@ const ADD_CELL: ToolSpec = ToolSpec {
         "properties": {
             "kind": { "type": "string", "description": "sql, python, markdown or chart." },
             "source": { "type": "string", "description": "The cell's text." },
-            "after": { "type": "string", "description": "The id of the cell to put it after. Put it last when this is left out." }
+            "after": { "type": "string", "description": "The id of the cell to put it after, as the notebook context shows it. Put it last when this is left out." }
         },
         "required": ["kind"]
     }"#,
@@ -199,7 +201,7 @@ const UPDATE_CELL: ToolSpec = ToolSpec {
     parameters: r#"{
         "type": "object",
         "properties": {
-            "id": { "type": "string", "description": "The cell's id." },
+            "id": { "type": "string", "description": "The cell's id, as the notebook context shows it." },
             "source": { "type": "string", "description": "The cell's new text." }
         },
         "required": ["id", "source"]
@@ -214,7 +216,7 @@ const DELETE_CELL: ToolSpec = ToolSpec {
     parameters: r#"{
         "type": "object",
         "properties": {
-            "id": { "type": "string", "description": "The cell's id." }
+            "id": { "type": "string", "description": "The cell's id, as the notebook context shows it." }
         },
         "required": ["id"]
     }"#,
@@ -228,7 +230,7 @@ const RENAME_CELL: ToolSpec = ToolSpec {
     parameters: r#"{
         "type": "object",
         "properties": {
-            "id": { "type": "string", "description": "The cell's id." },
+            "id": { "type": "string", "description": "The cell's id, as the notebook context shows it." },
             "name": { "type": "string", "description": "The new name. A letter or underscore, then letters, digits or underscores." }
         },
         "required": ["id", "name"]
@@ -243,7 +245,7 @@ const SET_CHART: ToolSpec = ToolSpec {
     parameters: r#"{
         "type": "object",
         "properties": {
-            "id": { "type": "string", "description": "The chart cell's id." },
+            "id": { "type": "string", "description": "The chart cell's id, as the notebook context shows it." },
             "spec": {
                 "type": "object",
                 "description": "The chart.",
@@ -286,7 +288,7 @@ const ADD_CHART: ToolSpec = ToolSpec {
             "sort": { "type": "string", "description": "none, value_desc, value_asc or label." },
             "horizontal": { "type": "boolean", "description": "Whether the bars lie down." },
             "stacked": { "type": "boolean", "description": "Whether the series are stacked." },
-            "after": { "type": "string", "description": "The id of the cell to put it after. Put it last when this is left out." }
+            "after": { "type": "string", "description": "The id of the cell to put it after, as the notebook context shows it. Put it last when this is left out." }
         },
         "required": ["source", "mark", "x"]
     }"#,
@@ -300,7 +302,7 @@ const RUN_CELLS: ToolSpec = ToolSpec {
     parameters: r#"{
         "type": "object",
         "properties": {
-            "ids": { "type": "array", "description": "The cells to run.", "items": { "type": "string" } }
+            "ids": { "type": "array", "description": "The ids of the cells to run, as the notebook context shows them.", "items": { "type": "string" } }
         },
         "required": ["ids"]
     }"#,
@@ -405,6 +407,10 @@ pub fn find(name: &str) -> Option<&'static ToolSpec> {
 
 /// Whether the user has to be asked before this tool runs.
 pub fn needs_approval(spec: &ToolSpec, permission: &str) -> bool {
+    // A query reads whatever the engine can reach, so the user sees it in every mode.
+    if spec.name == QUERY.name {
+        return true;
+    }
     match permission {
         "allow" => false,
         "ask-writes" => spec.writes,
@@ -492,8 +498,38 @@ pub fn preview(state: &AppState, name: &str, arguments: &Value) -> String {
             let path = arguments.get("path").and_then(|v| v.as_str()).unwrap_or("");
             format!("Open the notebook {path}.")
         }
+        "query" => {
+            let sql = arguments.get("sql").and_then(|v| v.as_str()).unwrap_or("");
+            format!("Run this query:\n\n{sql}")
+        }
         _ => format!("Run {name}."),
     }
+}
+
+/// What has to be true of the arguments before the user is asked about them.
+pub fn check(state: &AppState, name: &str, arguments: &Value) -> Result<(), String> {
+    let ids: Vec<String> = match name {
+        "delete_cell" => arguments.get("id").and_then(|v| v.as_str()).map(|id| vec![id.to_string()]).unwrap_or_default(),
+        "run_cells" => arguments
+            .get("ids")
+            .and_then(|v| v.as_array())
+            .map(|items| items.iter().filter_map(|i| i.as_str().map(str::to_string)).collect())
+            .unwrap_or_default(),
+        _ => return Ok(()),
+    };
+    if name == "run_cells" && ids.is_empty() {
+        return Err("which cells should run?".to_string());
+    }
+    let view = state.view();
+    let unknown: Vec<&String> = ids.iter().filter(|id| !view.cells.iter().any(|c| &c.cell.id == *id)).collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let list: Vec<&str> = unknown.iter().map(|id| id.as_str()).collect();
+    Err(format!(
+        "there is no cell with the id {}; the notebook context shows the id of every cell",
+        list.join(", ")
+    ))
 }
 
 /// Runs a tool and returns what the model should read.
@@ -540,12 +576,14 @@ pub fn context_block(state: &AppState, attachments: &[crate::agent::AgentAttachm
         out.push_str("\nCells:");
         for (index, cell) in view.cells.iter().enumerate() {
             let state = if cell.state == CellState::Never { String::new() } else { format!(" ({:?})", cell.state) };
+            // The id is what the tools take, so it is shown here with the number the user sees.
             out.push_str(&format!(
-                "\n  {}. {} {}{}",
+                "\n  {}. {} {}{} — id {}",
                 index + 1,
                 kind_label(cell.cell.kind),
                 cell.cell.name.as_str(),
                 state,
+                cell.cell.id,
             ));
         }
     }
@@ -572,16 +610,15 @@ fn list_context(state: &AppState) -> Result<(String, Value), String> {
     } else {
         out.push_str("Cells:\n");
         for (index, cell) in view.cells.iter().enumerate() {
-            let first = cell.cell.source.lines().find(|line| !line.trim().is_empty()).unwrap_or("");
-            let first = if first.len() > 80 { &first[..80] } else { first };
             let state = if cell.state == CellState::Never { String::new() } else { format!(" ({:?})", cell.state) };
             out.push_str(&format!(
-                "  {}. {} {}{} — {}\n",
+                "  {}. {} {}{} — id {}\n      {}\n",
                 index + 1,
                 kind_label(cell.cell.kind),
                 cell.cell.name.as_str(),
                 state,
-                first.trim(),
+                cell.cell.id,
+                first_line(&cell.cell.source),
             ));
         }
     }
@@ -648,7 +685,8 @@ fn profile_table(state: &AppState, arguments: &Value) -> Result<(String, Value),
             column.name,
             column.data_type,
             column.distinct,
-            column.nulls * 100.0,
+            // Already a percentage: DuckDB's summary says "33.33%", and the parser took the sign off.
+            column.nulls,
         ));
         if let (Some(min), Some(max)) = (&column.min, &column.max) {
             out.push_str(&format!(", {min} to {max}"));
@@ -699,8 +737,8 @@ fn query(state: &AppState, arguments: &Value) -> Result<(String, Value), String>
         .unwrap_or(QUERY_ROW_LIMIT as u64)
         .min(QUERY_ROW_LIMIT as u64) as usize;
 
-    // Only statements that read are allowed. The check is here, in the
-    // backend, so the model cannot get around it.
+    // Only statements that read are allowed, and only from the catalog. The check is
+    // here, in the backend, so the model cannot get around it.
     let statements = Parser::parse_sql(&DuckDbDialect, &sql).map_err(|e| format!("that is not valid SQL: {e}"))?;
     if statements.len() != 1 {
         return Err("run one statement at a time".to_string());
@@ -708,13 +746,101 @@ fn query(state: &AppState, arguments: &Value) -> Result<(String, Value), String>
     if !matches!(statements[0], Statement::Query(_)) {
         return Err("only SELECT and WITH statements can be run".to_string());
     }
+    reads_only_from_the_catalog(&statements[0])?;
 
+    // The cap is part of the statement, so the engine stops producing rows rather than
+    // bringing a whole result into memory and trimming it afterwards. The statement is
+    // on lines of its own, so that a comment at the end of it ends where it does.
+    let capped = format!("SELECT * FROM (\n{sql}\n) AS assistant_query LIMIT {limit}");
     let text = engine_read(state, move |conn| {
-        let (schema, batches) = engine::query_on(conn, &sql, &[])?;
+        let (schema, batches) = engine::query_on(conn, &capped, &[])?;
         Ok(rows_as_text(&schema, &batches, limit))
     })?;
     let details = json!({ "limit": limit });
     Ok((text, details))
+}
+
+/// The table functions that only make rows, and so cannot read anything.
+const SAFE_TABLE_FUNCTIONS: [&str; 3] = ["range", "generate_series", "unnest"];
+/// The functions that read a file or the environment wherever they are written.
+const READERS: [&str; 4] = ["read_text", "read_blob", "getenv", "parquet_bloom_probe"];
+
+/// Whether a statement reads nothing but the tables in the catalog.
+///
+/// DuckDB reads files and URLs through table functions (`read_csv`, `read_parquet`,
+/// `glob`, ...), through a string where a table name goes (`FROM '/etc/passwd'`) and
+/// through a few scalar functions (`read_text`). None of those is a write, so the
+/// read-only check does not catch them; this one does.
+fn reads_only_from_the_catalog(statement: &Statement) -> Result<(), String> {
+    struct Check;
+
+    impl Visitor for Check {
+        type Break = String;
+
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<String> {
+            let function = match factor {
+                // A table, or a table function: the two differ only in whether it has arguments.
+                TableFactor::Table { name, args, .. } => {
+                    if args.is_none() {
+                        return check_table_name(name);
+                    }
+                    name
+                }
+                TableFactor::Function { name, .. } => name,
+                // Something that wraps what the walk goes on into: a subquery, a join, a pivot.
+                TableFactor::Derived { .. }
+                | TableFactor::NestedJoin { .. }
+                | TableFactor::Pivot { .. }
+                | TableFactor::Unpivot { .. } => return ControlFlow::Continue(()),
+                other => {
+                    return ControlFlow::Break(format!("{other} is not something this can read"));
+                }
+            };
+            let name = last_part(function).to_ascii_lowercase();
+            if SAFE_TABLE_FUNCTIONS.contains(&name.as_str()) {
+                return ControlFlow::Continue(());
+            }
+            ControlFlow::Break(format!(
+                "the {name} function reads files or the network; read the project's tables by the names the catalog shows, and its files with read_file"
+            ))
+        }
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<String> {
+            if let Expr::Function(function) = expr {
+                let name = last_part(&function.name).to_ascii_lowercase();
+                if READERS.contains(&name.as_str()) {
+                    return ControlFlow::Break(format!("the {name} function reads a file or the environment, which this cannot do"));
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    match statement.visit(&mut Check) {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(why) => Err(why),
+    }
+}
+
+/// Whether a table's name is a name and nothing else. A string where a name goes is a
+/// file the engine would go and read.
+fn check_table_name(name: &ObjectName) -> ControlFlow<String> {
+    for part in &name.0 {
+        let Some(ident) = part.as_ident() else {
+            return ControlFlow::Break(format!("{name} is not a table in the catalog"));
+        };
+        if ident.quote_style == Some('\'') || ident.value.chars().any(|c| matches!(c, '/' | '\\' | '*' | '?' | '~' | ':')) {
+            return ControlFlow::Break(format!(
+                "{name} is not a table in the catalog; a file is read by the name the catalog gives it, or with read_file"
+            ));
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+/// The last part of a name, which is the function's own name when it is qualified.
+fn last_part(name: &ObjectName) -> &str {
+    name.0.last().and_then(|part| part.as_ident()).map(|ident| ident.value.as_str()).unwrap_or("")
 }
 
 /// A cell's source and what it produced.
@@ -723,7 +849,7 @@ fn read_cell(state: &AppState, arguments: &Value) -> Result<(String, Value), Str
     let view = state.view();
     let cell = view.cells.iter().find(|c| c.cell.id == id).ok_or("there is no cell with that id")?;
     let mut out = format!(
-        "Cell {} ({}), state {:?}\n\n{}",
+        "Cell {} ({}), id {id}, state {:?}\n\n{}",
         view.cells.iter().position(|c| c.cell.id == id).map(|i| i + 1).unwrap_or(0),
         kind_label(cell.cell.kind),
         cell.state,
@@ -762,8 +888,12 @@ fn read_file(state: &AppState, arguments: &Value) -> Result<(String, Value), Str
     let path = arguments.get("path").and_then(|v| v.as_str()).ok_or("which file?")?;
     let limit = arguments.get("maxBytes").and_then(|v| v.as_u64()).unwrap_or(200_000).min(200_000) as usize;
     let full = project_file(state, path)?;
-    let bytes = std::fs::read(&full).map_err(|e| format!("cannot read that file: {e}"))?;
-    let text = String::from_utf8_lossy(&bytes[..bytes.len().min(limit)]).to_string();
+    // Only as much as was asked for is read, so a file of any size costs the same.
+    let mut bytes = Vec::new();
+    std::fs::File::open(&full)
+        .and_then(|file| file.take(limit as u64).read_to_end(&mut bytes))
+        .map_err(|e| format!("cannot read that file: {e}"))?;
+    let text = String::from_utf8_lossy(&bytes).to_string();
     let details = json!({ "path": path, "bytes": bytes.len() });
     Ok((text, details))
 }
@@ -829,7 +959,7 @@ async fn add_cell(state: &Arc<AppState>, arguments: &Value) -> Result<(String, V
     state.emit();
     let number = state.view().cells.iter().position(|c| c.cell.id == id).map(|i| i + 1).unwrap_or(0);
     Ok((
-        format!("Added a {} cell as cell {number}.", kind_label(kind)),
+        format!("Added a {} cell as cell {number}, id {id}.", kind_label(kind)),
         json!({ "id": id, "number": number }),
     ))
 }
@@ -848,6 +978,7 @@ async fn update_cell(state: &Arc<AppState>, arguments: &Value) -> Result<(String
 fn delete_cell(state: &Arc<AppState>, arguments: &Value) -> Result<(String, Value), String> {
     refuse_while_running(state)?;
     let id = arguments.get("id").and_then(|v| v.as_str()).ok_or("which cell?")?;
+    check(state, "delete_cell", arguments)?;
     crate::commands::delete_cells(state, &[id.to_string()])?;
     state.emit();
     Ok((format!("Deleted cell {id}."), json!({ "id": id })))
@@ -881,20 +1012,17 @@ fn add_chart(state: &Arc<AppState>, arguments: &Value) -> Result<(String, Value)
     let spec = chart_spec(arguments)?;
     check_chart(state, &spec)?;
     let after = arguments.get("after").and_then(|v| v.as_str());
+    let before: Vec<String> = state.view().cells.iter().map(|c| c.cell.id.clone()).collect();
     let view = crate::commands::add_chart_cell(state, after, spec.clone())?;
     state.emit();
-    let number = view
-        .cells
-        .iter()
-        .position(|c| c.cell.chart.as_ref() == Some(&spec))
-        .map(|index| index + 1)
-        .unwrap_or(0);
+    let id = view.cells.iter().find(|c| !before.contains(&c.cell.id)).map(|c| c.cell.id.clone()).unwrap_or_default();
+    let number = view.cells.iter().position(|c| c.cell.id == id).map(|index| index + 1).unwrap_or(0);
     Ok((
         format!(
-            "Added a chart on cell {number}: a {} of {} by {}.",
+            "Added a chart on cell {number}, id {id}: a {} of {} by {}.",
             spec.mark, spec.source, spec.x
         ),
-        json!({ "number": number, "source": spec.source, "x": spec.x }),
+        json!({ "id": id, "number": number, "source": spec.source, "x": spec.x }),
     ))
 }
 
@@ -905,9 +1033,8 @@ async fn run_cells(state: &Arc<AppState>, arguments: &Value) -> Result<(String, 
         .and_then(|v| v.as_array())
         .map(|items| items.iter().filter_map(|i| i.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
-    if ids.is_empty() {
-        return Err("which cells should run?".to_string());
-    }
+    // Checked before anything is run: a cell that is not there would start no run at all.
+    check(state, "run_cells", arguments)?;
     crate::runner::run_and_wait(state.clone(), ids.clone()).await?;
     state.emit();
 
@@ -976,6 +1103,19 @@ fn table_name(arguments: &Value) -> Result<String, String> {
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .ok_or_else(|| "which table?".to_string())
+}
+
+/// The first line of a cell that has something on it, cut on a character.
+///
+/// The cut is by characters, not bytes: a byte index that falls inside a character
+/// would panic, and a cell holds whatever the user typed.
+fn first_line(source: &str) -> String {
+    let line = source.lines().find(|line| !line.trim().is_empty()).unwrap_or("").trim();
+    if line.chars().count() > 80 {
+        format!("{}…", line.chars().take(80).collect::<String>())
+    } else {
+        line.to_string()
+    }
 }
 
 /// The name of a cell kind, the way the app shows it.
@@ -1156,6 +1296,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
     use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
 
     use crate::engine::Engine;
     use crate::session::Workspace;
@@ -1230,9 +1371,163 @@ mod tests {
     fn every_operation_is_permitted_by_default() {
         for spec in all() {
             assert!(needs_approval(spec, "ask-all"), "{} is not permitted", spec.name);
-            assert_eq!(needs_approval(spec, "allow"), false);
-            assert_eq!(needs_approval(spec, "ask-writes"), spec.writes);
+            assert_eq!(needs_approval(spec, "allow"), spec.name == "query");
+            assert_eq!(needs_approval(spec, "ask-writes"), spec.writes || spec.name == "query");
         }
+    }
+
+    /// The same state, to hand to something that runs on its own.
+    fn shared() -> Arc<AppState> {
+        Arc::new(state())
+    }
+
+    /// A file outside the engine, holding something the assistant must not be able to read.
+    fn secret() -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("analyzer-secret-{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&path, "the-secret").unwrap();
+        path
+    }
+
+    #[test]
+    fn the_context_shows_the_id_of_every_cell() {
+        let state = state();
+        let view = crate::commands::add_cell(&state, CellKind::Sql, None, None);
+        let id = view.cells[0].cell.id.clone();
+
+        let context = context_block(&state, &[]);
+        assert!(context.contains(&format!("id {id}")), "{context}");
+        let (listed, _) = list_context(&state).unwrap();
+        assert!(listed.contains(&format!("id {id}")), "{listed}");
+    }
+
+    #[test]
+    fn a_long_first_line_is_cut_on_a_character() {
+        let state = state();
+        let view = crate::commands::add_cell(&state, CellKind::Markdown, None, None);
+        let id = view.cells[0].cell.id.clone();
+        // Eighty-one characters, so the eightieth byte falls inside the twenty-seventh.
+        state.ws.lock().unwrap().notebook().cell(&id).unwrap().source = "数".repeat(81);
+
+        let (listed, _) = list_context(&state).unwrap();
+        assert!(listed.contains(&format!("{}…", "数".repeat(80))), "{listed}");
+
+        // A line that is long in bytes but not in characters is shown whole.
+        state.ws.lock().unwrap().notebook().cell(&id).unwrap().source = "数".repeat(27);
+        let (listed, _) = list_context(&state).unwrap();
+        assert!(listed.contains(&format!("{}\n", "数".repeat(27))), "{listed}");
+    }
+
+    #[test]
+    fn the_share_of_missing_values_is_told_as_it_is() {
+        let state = state();
+        state.engine.execute("CREATE TABLE t AS SELECT * FROM (VALUES (1), (2), (NULL)) v(x)").unwrap();
+        let (text, _) = profile_table(&state, &json!({ "name": "t" })).unwrap();
+        assert!(text.contains("33% missing"), "{text}");
+        assert!(!text.contains("3333"), "{text}");
+    }
+
+    #[test]
+    fn a_query_cannot_read_a_file() {
+        let state = state();
+        let path = secret();
+        let path = path.to_string_lossy();
+        let dir = std::env::temp_dir().to_string_lossy().to_string();
+        for sql in [
+            format!("SELECT * FROM read_text('{path}')"),
+            format!("SELECT read_text('{path}')"),
+            format!("SELECT * FROM '{path}'"),
+            format!("SELECT * FROM read_csv_auto('{path}')"),
+            format!("SELECT * FROM glob('{dir}/*')"),
+            format!("SELECT getenv('HOME')"),
+            format!("WITH x AS (SELECT * FROM read_parquet('{path}')) SELECT * FROM x"),
+            format!("SELECT * FROM sales JOIN (SELECT * FROM read_json_auto('{path}')) t ON true"),
+        ] {
+            let error = query(&state, &json!({ "sql": sql })).unwrap_err();
+            assert!(!error.contains("the-secret"), "{sql}: {error}");
+        }
+        let _ = std::fs::remove_file(path.to_string());
+    }
+
+    #[test]
+    fn a_query_reads_the_tables_in_the_catalog() {
+        let state = state();
+        for sql in [
+            "SELECT * FROM range(3)",
+            "SELECT * FROM unnest([1, 2])",
+            "SELECT * FROM (SELECT 1 AS a) t",
+            "WITH x AS (SELECT * FROM sales) SELECT count(*) FROM x",
+            "SELECT s.region FROM sales s JOIN sales t ON s.id = t.id",
+            "SELECT * FROM \"sales\"",
+        ] {
+            let (text, _) = query(&state, &json!({ "sql": sql })).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert!(!text.is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_query_that_ends_with_a_comment_is_still_run() {
+        let state = state();
+        let (text, _) = query(&state, &json!({ "sql": "SELECT region FROM sales -- the regions\n" })).unwrap();
+        assert!(text.contains("North"), "{text}");
+    }
+
+    #[test]
+    fn a_query_brings_back_no_more_than_it_was_asked_for() {
+        let state = state();
+        let (text, _) = query(&state, &json!({ "sql": "SELECT * FROM range(1000000)", "limit": 5 })).unwrap();
+        // A header, the line under it, and five rows.
+        assert_eq!(text.lines().count(), 7, "{text}");
+        assert!(text.contains("| 4 |"), "{text}");
+        assert!(!text.contains("| 5 |"), "{text}");
+    }
+
+    #[test]
+    fn a_file_is_read_only_as_far_as_was_asked() {
+        let state = state();
+        let project = std::env::temp_dir().join(format!("analyzer-project-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("big.txt"), "x".repeat(5_000_000)).unwrap();
+        state.ws.lock().unwrap().project = Some(crate::project::Project {
+            path: project.to_string_lossy().to_string(),
+            name: "p".to_string(),
+            files: Vec::new(),
+            notebooks: Vec::new(),
+            connections: Vec::new(),
+        });
+
+        let (text, details) = read_file(&state, &json!({ "path": "big.txt", "maxBytes": 10 })).unwrap();
+        assert_eq!(text.len(), 10);
+        assert_eq!(details["bytes"], 10);
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn a_cell_that_is_not_there_is_not_deleted_or_run() {
+        let state = shared();
+        let view = crate::commands::add_cell(&state, CellKind::Sql, None, None);
+        let id = view.cells[0].cell.id.clone();
+
+        let error = delete_cell(&state, &json!({ "id": "nope" })).unwrap_err();
+        assert!(error.contains("nope"), "{error}");
+        assert_eq!(state.view().cells.len(), 1, "the cell is still there");
+
+        let started = Instant::now();
+        let error = tauri::async_runtime::block_on(run_cells(&state, &json!({ "ids": ["nope"] }))).unwrap_err();
+        assert!(error.contains("nope"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(2), "it did not wait for a run that never started");
+        assert_eq!(state.view().cells[0].cell.id, id);
+    }
+
+    #[test]
+    fn running_cells_waits_for_them_and_comes_back() {
+        let state = shared();
+        let view = crate::commands::add_cell(&state, CellKind::Sql, None, None);
+        let id = view.cells[0].cell.id.clone();
+        tauri::async_runtime::block_on(crate::commands::set_source(&state, &id, "SELECT 1 AS one")).unwrap();
+
+        let (text, _) = tauri::async_runtime::block_on(run_cells(&state, &json!({ "ids": [id.clone()] }))).unwrap();
+        assert!(text.contains("ran"), "{text}");
+        assert_eq!(state.view().cells[0].state, CellState::Ok);
     }
 
     #[test]

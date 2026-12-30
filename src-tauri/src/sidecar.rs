@@ -74,7 +74,7 @@ impl Sidecar {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let current = self.generation.clone();
         self.shutdown();
-        let mut child = Command::new(python)
+        let mut child = python_command(python)
             .args(["-m", "analyzer_kernel"])
             .env("PYTHONPATH", module_dir)
             .env("ANALYZER_DATA_ADDR", data_addr)
@@ -281,16 +281,64 @@ fn push_bundle(outputs: &mut Vec<Output>, data: &Value) {
     outputs.push(Output::Text { text: data.to_string() });
 }
 
+/// The Resources folder of an app bundle, when the app is running from one.
+///
+/// A bundled app keeps its Python runtime, the kernel and the assistant there, beside the
+/// `MacOS` folder that holds the executable. In development the executable is in Cargo's
+/// output folder, and this is `None`.
+pub fn resources_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let macos = exe.parent()?;
+    if macos.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let resources = macos.parent()?.join("Resources");
+    resources.is_dir().then_some(resources)
+}
+
+/// The interpreter, set up to run the kernel's code.
+///
+/// The runtime that ships inside the app must not write next to the code it imports: the app
+/// has to stay as it was built.
+fn python_command(python: &Path) -> Command {
+    let mut command = Command::new(python);
+    if resources_dir().is_some() {
+        command.env("PYTHONDONTWRITEBYTECODE", "1");
+    }
+    command
+}
+
 /// The directory that holds `analyzer_kernel`.
 pub fn module_dir() -> Option<PathBuf> {
-    std::env::var_os("ANALYZER_SIDECAR_DIR").map(PathBuf::from).or_else(|| {
-        let exe = std::env::current_exe().ok()?;
+    if let Some(dir) = std::env::var_os("ANALYZER_SIDECAR_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    let exe = std::env::current_exe().ok()?;
+    let bundled = resources_dir().map(|dir| dir.join("sidecar"));
+    bundled.filter(|dir| dir.join("analyzer_kernel").is_dir()).or_else(|| {
         exe.ancestors()
             .skip(1)
             .take(6)
             .map(|dir| dir.join("sidecar"))
             .find(|dir| dir.join("analyzer_kernel").is_dir())
     })
+}
+
+/// The Python that ships inside an app bundle, if it does.
+fn bundled_python() -> Option<PathBuf> {
+    let bin = resources_dir()?.join("python").join("bin");
+    std::fs::read_dir(bin)
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .find(|path| {
+            let named = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix("python3."))
+                .is_some_and(|version| !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()));
+            named && path.is_file()
+        })
 }
 
 /// The interpreter inside a virtual environment.
@@ -303,6 +351,9 @@ pub fn resolve_python() -> Option<(PathBuf, PathBuf)> {
     let module_dir = module_dir()?;
     if let Some(python) = std::env::var_os("ANALYZER_PYTHON") {
         return Some((PathBuf::from(python), module_dir));
+    }
+    if let Some(python) = bundled_python() {
+        return Some((python, module_dir));
     }
     let venv = venv_python(&module_dir.join(".venv"));
     venv.is_file().then_some((venv, module_dir))
@@ -355,6 +406,6 @@ fn run(program: &str, args: &[&str], on_line: &(dyn Fn(&str) + Sync)) -> Result<
 }
 
 pub fn python_version(python: &Path) -> Option<String> {
-    let out = Command::new(python).args(["-c", "import sys; print(sys.version.split()[0])"]).output().ok()?;
+    let out = python_command(python).args(["-c", "import sys; print(sys.version.split()[0])"]).output().ok()?;
     String::from_utf8(out.stdout).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }

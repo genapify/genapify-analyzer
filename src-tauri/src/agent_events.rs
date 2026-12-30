@@ -13,16 +13,17 @@ static HANDLE: OnceLock<AppHandle> = OnceLock::new();
 
 /// What a test listens with, when there is no window to send to.
 type Sink = Box<dyn Fn(&str, &Value) + Send + Sync>;
-static SINK: OnceLock<Mutex<Option<Sink>>> = OnceLock::new();
+static SINKS: OnceLock<Mutex<Vec<Sink>>> = OnceLock::new();
 
 pub fn set_handle(handle: AppHandle) {
     let _ = HANDLE.set(handle);
 }
 
 /// Hears everything the assistant sends, by name and payload. The app sends it
-/// to the window; a test, which has no window, listens this way.
+/// to the window; a test, which has no window, listens this way. Every test that
+/// listens hears everything, so one test's assistant does not hide another's.
 pub fn listen(sink: impl Fn(&str, &Value) + Send + Sync + 'static) {
-    *SINK.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(Box::new(sink));
+    SINKS.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap().push(Box::new(sink));
 }
 
 fn emit(name: &str, payload: Value) {
@@ -30,8 +31,8 @@ fn emit(name: &str, payload: Value) {
         let _ = handle.emit(name, payload);
         return;
     }
-    if let Some(sink) = SINK.get().and_then(|sink| sink.lock().ok()) {
-        if let Some(sink) = sink.as_ref() {
+    if let Ok(sinks) = SINKS.get_or_init(|| Mutex::new(Vec::new())).lock() {
+        for sink in sinks.iter() {
             sink(name, &payload);
         }
     }
@@ -45,6 +46,11 @@ pub fn emit_delta(request_id: &str, text: &str) {
 /// The turn is over.
 pub fn emit_done(request_id: &str) {
     emit("agent://done", json!({ "requestId": request_id }));
+}
+
+/// The turn was stopped: what it was waiting for is dropped, and nothing more comes of it.
+pub fn emit_aborted(request_id: &str) {
+    emit("agent://aborted", json!({ "requestId": request_id }));
 }
 
 /// Something went wrong.

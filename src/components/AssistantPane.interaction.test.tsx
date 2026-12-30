@@ -49,10 +49,10 @@ async function type(selector: string, text: string): Promise<void> {
   });
 }
 
-async function press(selector: string, key: string): Promise<void> {
+async function press(selector: string, key: string, init: KeyboardEventInit = {}): Promise<void> {
   const field = find(selector);
   await act(async () => {
-    field.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+    field.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }));
   });
 }
 
@@ -133,6 +133,13 @@ describe('pointing with @', () => {
     await type('textarea', 'mail@');
     expect(container.querySelector('.mentions')).toBeNull();
   });
+
+  it('does not take a candidate of an input method for a choice', async () => {
+    await type('textarea', '@');
+    await press('textarea', 'Enter', { keyCode: 229 });
+    expect(container.querySelector('.mentions')).not.toBeNull();
+    expect(all('.chip')).toHaveLength(0);
+  });
 });
 
 describe('a turn', () => {
@@ -162,6 +169,19 @@ describe('a turn', () => {
 
     await click('button[aria-label="Stop"]');
     expect(agentApi.abort).toHaveBeenCalled();
+  });
+
+  it('is not sent while an input method is choosing a character', async () => {
+    await type('textarea', '你好');
+    // The press that commits a candidate arrives as Enter; only the key code says what it was.
+    await press('textarea', 'Enter', { keyCode: 229 });
+    await press('textarea', 'Enter', { isComposing: true });
+    expect(agentApi.prompt).not.toHaveBeenCalled();
+    expect(find<HTMLTextAreaElement>('textarea').value).toBe('你好');
+
+    // The next Enter, with nothing being composed, sends it.
+    await press('textarea', 'Enter');
+    expect(agentApi.prompt).toHaveBeenCalledWith('你好', []);
   });
 
   it('shows a failure in the words the backend chose', async () => {
@@ -199,6 +219,13 @@ describe('what the assistant waits for', () => {
     await type('.question-input input', 'the West');
     await press('.question-input input', 'Enter');
     expect(agentApi.answer).toHaveBeenCalledWith('q2', 'the West');
+  });
+
+  it('is not answered while an input method is choosing a character', async () => {
+    await act(async () => emit('question', { callId: 'q3', question: 'Which region?', options: [] }));
+    await type('.question-input input', 'the West');
+    await press('.question-input input', 'Enter', { keyCode: 229 });
+    expect(agentApi.answer).not.toHaveBeenCalled();
   });
 });
 

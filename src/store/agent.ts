@@ -41,6 +41,8 @@ interface AgentState {
 
   init: () => Promise<void>;
   listen: () => Promise<() => void>;
+  /** Puts the pane back to how it is before anything is known. */
+  reset: () => void;
   send: (text?: string) => Promise<void>;
   steer: (text: string) => Promise<void>;
   stop: () => Promise<void>;
@@ -68,7 +70,13 @@ function shown(role: string, text: string): AgentMessage {
   return { id: id(), role: role === 'user' ? 'user' : 'assistant', text };
 }
 
-export const useAgent = create<AgentState>()((set, get) => ({
+/** What the pane knows before anything is loaded. */
+type Blank = Pick<
+  AgentState,
+  'status' | 'settings' | 'policy' | 'sessions' | 'sessionId' | 'messages' | 'tools' | 'approvals' | 'questions' | 'draft' | 'attached' | 'busy'
+>;
+
+const blank = (): Blank => ({
   status: null,
   settings: null,
   policy: { disabled: [] },
@@ -81,8 +89,20 @@ export const useAgent = create<AgentState>()((set, get) => ({
   draft: '',
   attached: [],
   busy: false,
+});
+
+/** What a turn leaves behind when it is over, however it ended. */
+const settled = () => ({ busy: false, tools: [], approvals: [], questions: [] });
+
+export const useAgent = create<AgentState>()((set, get) => ({
+  ...blank(),
+
+  reset: () => set(blank()),
 
   init: async () => {
+    // Nothing of what was on screen before belongs to what is opened now: not another
+    // account's conversation, not another project's.
+    get().reset();
     const [status, settings, policy, sessions] = await Promise.all([
       agentApi.status(),
       agentApi.settings(),
@@ -108,18 +128,21 @@ export const useAgent = create<AgentState>()((set, get) => ({
       }),
       agentApi.onDone(() => {
         set({
-          busy: false,
-          tools: [],
+          ...settled(),
           messages: get().messages.map((message) => (message.streaming ? { ...message, streaming: false } : message)),
         });
         void get().refreshSessions();
       }),
+      agentApi.onAborted(() => {
+        // What the turn was waiting for is gone; a card that is still on screen does nothing.
+        set({
+          ...settled(),
+          messages: get().messages.map((message) => (message.streaming ? { ...message, streaming: false } : message)),
+        });
+      }),
       agentApi.onError(({ message, kind }) => {
         set({
-          busy: false,
-          tools: [],
-          approvals: [],
-          questions: [],
+          ...settled(),
           messages: [...get().messages, { id: id(), role: 'error', text: message, kind }],
         });
       }),
@@ -138,7 +161,14 @@ export const useAgent = create<AgentState>()((set, get) => ({
         if (status.state !== 'online') set({ busy: false, approvals: [], questions: [] });
       }),
       agentApi.onSession(({ id: sessionId, messages }) => {
-        set({ sessionId: sessionId || null, messages: messages.map((message) => shown(message.role, message.text)) });
+        const { busy, messages: onScreen } = get();
+        // While a message is on its way, the pane is ahead of the conversation the backend
+        // has: the message being sent is not in it yet, and a conversation that has only
+        // just been created has nothing in it at all. What the pane shows is kept then.
+        const ahead =
+          busy && messages.length <= onScreen.length && messages.every((m, i) => onScreen[i].role === m.role && onScreen[i].text === m.text);
+        if (ahead) set({ sessionId: sessionId || null });
+        else set({ sessionId: sessionId || null, messages: messages.map((message) => shown(message.role, message.text)) });
       }),
     ]);
     return () => offs.forEach((off) => off());
@@ -176,8 +206,10 @@ export const useAgent = create<AgentState>()((set, get) => ({
   },
 
   stop: async () => {
-    await agentApi.abort();
-    set({ busy: false });
+    // The backend drops what the turn was waiting for and says so. The pane is cleared
+    // here as well, for when it could not be reached.
+    await agentApi.abort().catch(() => undefined);
+    set(settled());
   },
 
   approve: async (approved) => {
@@ -185,7 +217,8 @@ export const useAgent = create<AgentState>()((set, get) => ({
     const [approval, ...rest] = get().approvals;
     if (!approval) return;
     set({ approvals: rest });
-    await agentApi.approve(approval.callId, approved);
+    // A card whose turn was stopped at that very moment is refused by the backend.
+    await agentApi.approve(approval.callId, approved).catch(() => undefined);
   },
 
   answer: async (text) => {
@@ -195,7 +228,7 @@ export const useAgent = create<AgentState>()((set, get) => ({
     if (text.trim()) {
       set({ messages: [...get().messages, { id: id(), role: 'user', text: text.trim(), steered: true }] });
     }
-    await agentApi.answer(question.callId, text);
+    await agentApi.answer(question.callId, text).catch(() => undefined);
   },
 
   setDraft: (draft) => set({ draft }),
@@ -215,12 +248,15 @@ export const useAgent = create<AgentState>()((set, get) => ({
   },
 
   newSession: async () => {
-    set({ messages: [], sessionId: null, tools: [], approvals: [], questions: [], busy: false });
+    // A turn that is still running belongs to the conversation that is being left.
+    await get().stop();
+    set({ messages: [], sessionId: null, ...settled() });
     await agentApi.newSession();
   },
 
   openSession: async (sessionId) => {
-    set({ messages: [], tools: [], approvals: [], questions: [], busy: false });
+    await get().stop();
+    set({ messages: [], ...settled() });
     await agentApi.openSession(sessionId);
   },
 
